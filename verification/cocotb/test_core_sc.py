@@ -1,0 +1,201 @@
+"""pytest entry point for the single-cycle core regression.
+
+    pytest verification/cocotb -v                 # full regression
+    pytest verification/cocotb -k directed        # just the directed tests
+    CF_RANDOM_SEEDS=500 pytest verification/cocotb -k random
+    CF_WAVES=1 pytest verification/cocotb -k "directed and mem"   # dump waves
+
+Each program runs in its own simulator process (fresh memory, fresh state).
+Per-run artefacts go to build/sim/<test-name>/: results.xml, sim log,
+coverage JSON, and dump.vcd when CF_WAVES=1.
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+from cocotb.runner import get_runner
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path[:0] = [str(ROOT / "verification" / "lib")]
+
+import rv32i_enc as enc  # noqa: E402
+from random_program import generate  # noqa: E402
+
+BUILD = ROOT / "build"
+PROGRAMS = BUILD / "programs"
+SIM = BUILD / "sim"
+WAVES = os.environ.get("CF_WAVES", "0") == "1"
+COVERAGE = os.environ.get("CF_CODE_COVERAGE", "0") == "1"
+RANDOM_SEEDS = int(os.environ.get("CF_RANDOM_SEEDS", "100"))
+RANDOM_LEN = int(os.environ.get("CF_RANDOM_LEN", "400"))
+
+# The simulator process imports the tb_*.py modules from this directory.
+os.environ["PYTHONPATH"] = os.pathsep.join(
+    [str(Path(__file__).parent)] + [p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p])
+
+RTL = [ROOT / p for p in (ROOT / "scripts" / "rtl_files.txt").read_text().split()]
+SVA = [ROOT / "verification" / "sva" / "cf_core_sc_sva.sv"]
+
+
+def _build(toplevel: str, sources, build_dir: Path):
+    runner = get_runner("verilator")
+    args = ["--assert", "-Wno-fatal", "--x-assign", "unique", "--x-initial", "unique"]
+    if WAVES:
+        args += ["--trace-structs"]
+    if COVERAGE:
+        args += ["--coverage-line", "--coverage-toggle", "--coverage-user"]
+    runner.build(
+        verilog_sources=[str(s) for s in sources],
+        hdl_toplevel=toplevel,
+        build_dir=str(build_dir),
+        build_args=args,
+        waves=WAVES,
+        always=False,
+    )
+    return runner
+
+
+@pytest.fixture(scope="session")
+def soc_runner():
+    return _build("cf_soc_sc", RTL + SVA, BUILD / "verilator_soc" / ("waves" if WAVES else "nowaves"))
+
+
+@pytest.fixture(scope="session")
+def programs():
+    subprocess.run(["make", "-s", "-C", str(ROOT / "verification" / "programs")], check=True)
+    return PROGRAMS
+
+
+def write_hex(path: Path, words) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(f"{w & 0xFFFF_FFFF:08x}\n" for w in words))
+    return path
+
+
+def run_program(runner, name: str, hex_path: Path, expect: str = "pass",
+                console: str | None = None, max_cycles: int = 200000):
+    test_dir = SIM / name
+    test_dir.mkdir(parents=True, exist_ok=True)
+    env = {
+        "CF_HEX": str(hex_path),
+        "CF_EXPECT": expect,
+        "CF_MAX_CYCLES": str(max_cycles),
+        "CF_COV_OUT": str(test_dir / "func_cov.json"),
+    }
+    if console:
+        env["CF_CONSOLE"] = console
+    results = runner.test(
+        hdl_toplevel="cf_soc_sc",
+        test_module="tb_core_sc",
+        test_dir=str(test_dir),
+        test_args=["+verilator+rand+reset+2", "+verilator+seed+1"],
+        plusargs=[f"+HEX={hex_path}"],
+        extra_env=env,
+        waves=WAVES,
+    )
+    _check_results(results)
+
+
+def _check_results(results_xml):
+    import xml.etree.ElementTree as ET
+    tree = ET.parse(results_xml)
+    cases = list(tree.iter("testcase"))
+    assert cases, "simulation produced no test results (crash or assertion abort?)"
+    for case in cases:
+        failure = case.find("failure")
+        assert failure is None, failure.get("message") or "cocotb test failed"
+
+
+# ---------------------------------------------------------------------------
+# Directed programs (assembled by GCC from verification/programs/)
+# ---------------------------------------------------------------------------
+DIRECTED = ["alu", "branch", "jump", "mem", "upper"]
+
+
+@pytest.mark.parametrize("name", DIRECTED)
+def test_directed(soc_runner, programs, name):
+    run_program(soc_runner, f"directed_{name}", programs / f"{name}.hex")
+
+
+def test_c_sort(soc_runner, programs):
+    run_program(soc_runner, "c_sort", programs / "sort.hex", console="sort ok, checksum=0x")
+
+
+# ---------------------------------------------------------------------------
+# Trap programs: each must halt with the right cause and change no state.
+# ---------------------------------------------------------------------------
+TRAPS = {
+    "illegal_all_zero": ([0x0000_0000], 2),
+    "illegal_all_ones": ([0xFFFF_FFFF], 2),
+    "illegal_csrrw": ([0x3400_9073], 2),                     # csrrw x0, mscratch, x1
+    "illegal_bad_funct7": ([enc.alu_r("add", 1, 2, 3) | (1 << 25)], 2),
+    "illegal_slli_funct7": ([enc.shift_i("slli", 1, 2, 3) | (0x20 << 25)], 2),
+    "illegal_branch_f3": ([enc.branch("beq", 0, 0, 8) | (2 << 12)], 2),
+    "illegal_jalr_f3": ([enc.jalr(1, 0, 0) | (1 << 12)], 2),
+    "illegal_fence_i": ([0x0000_100F], 2),
+    "load_lw_misaligned": (enc.li(5, 0x8001) + [enc.load("lw", 6, 5, 0)], 4),
+    "load_lh_misaligned": (enc.li(5, 0x8003) + [enc.load("lh", 6, 5, 0)], 4),
+    "store_sw_misaligned": (enc.li(5, 0x8002) + [enc.store("sw", 6, 5, 0)], 6),
+    "store_sh_misaligned": (enc.li(5, 0x8001) + [enc.store("sh", 6, 5, 0)], 6),
+    "jal_misaligned": ([enc.jal(1, 6)], 0),
+    "jalr_misaligned": (enc.li(5, 0x102) + [enc.jalr(1, 5, 0)], 0),
+    "branch_misaligned": ([enc.branch("beq", 0, 0, 6)], 0),
+}
+
+
+@pytest.mark.parametrize("name", list(TRAPS))
+def test_trap(soc_runner, name):
+    words, cause = TRAPS[name]
+    hex_path = write_hex(BUILD / "trap_programs" / f"{name}.hex", [enc.NOP] + words + [enc.ECALL])
+    run_program(soc_runner, f"trap_{name}", hex_path, expect=f"trap:{cause}")
+
+
+def test_ebreak_halts(soc_runner):
+    hex_path = write_hex(BUILD / "trap_programs" / "ebreak.hex", enc.li(10, 0) + [enc.EBREAK, 0])
+    run_program(soc_runner, "ebreak_halts", hex_path, expect="halt")
+
+
+def test_branch_not_taken_misaligned_target_ok(soc_runner):
+    # A NOT-taken branch with a misaligned offset must not trap: the target
+    # is only checked when the branch is taken.
+    words = [enc.alu_i("addi", 1, 0, 1), enc.branch("beq", 1, 0, 6), enc.ECALL]
+    hex_path = write_hex(BUILD / "trap_programs" / "branch_nt_misaligned.hex", words)
+    run_program(soc_runner, "branch_nt_misaligned_ok", hex_path, expect="halt")
+
+
+# ---------------------------------------------------------------------------
+# Constrained-random programs
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("seed", range(RANDOM_SEEDS))
+def test_random(soc_runner, seed):
+    words = generate(seed, RANDOM_LEN)
+    hex_path = write_hex(BUILD / "random_programs" / f"seed{seed}.hex", words)
+    run_program(soc_runner, f"random_seed{seed}", hex_path, expect="halt")
+
+
+@pytest.mark.parametrize("seed", range(10))
+def test_random_misaligned(soc_runner, seed):
+    # Misaligned offsets are mixed in, so the program usually traps partway.
+    # Lock-step comparison still checks every instruction before the trap and
+    # the trap cause itself.
+    words = generate(10_000 + seed, RANDOM_LEN, misaligned=True)
+    hex_path = write_hex(BUILD / "random_programs" / f"mis_seed{seed}.hex", words)
+    run_program(soc_runner, f"random_misaligned_seed{seed}", hex_path, expect="any")
+
+
+# ---------------------------------------------------------------------------
+# ALU unit test
+# ---------------------------------------------------------------------------
+def test_alu_unit():
+    runner = _build("cf_alu", [ROOT / "rtl/core/cf_pkg.sv", ROOT / "rtl/core/cf_alu.sv"],
+                    BUILD / "verilator_alu")
+    test_dir = SIM / "alu_unit"
+    test_dir.mkdir(parents=True, exist_ok=True)
+    results = runner.test(hdl_toplevel="cf_alu", test_module="tb_alu", test_dir=str(test_dir),
+                          )
+    _check_results(results)

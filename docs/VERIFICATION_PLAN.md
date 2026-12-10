@@ -1,0 +1,161 @@
+# CoreForge verification plan
+
+Scope: the single-cycle RV32I core (milestone 1). The plan will grow with the pipeline milestone; most of the infrastructure here (reference model, lock-step checker, random generator, coverage model) is meant to be reused unchanged for the pipelined core.
+
+Measured results for this plan are in [RESULTS.md](RESULTS.md). Nothing in this file is a result.
+
+## Strategy
+
+The core is checked four ways, from narrowest to broadest:
+
+1. Unit test of the ALU against a Python model (corner values plus 20,000 random vectors).
+2. Lock-step comparison of the whole core against an independent instruction set simulator (`reference_model/rv32i_iss.py`). After every retired instruction the testbench compares PC, instruction word, destination register and value, next PC, memory address, read and write byte masks, and store data. The first mismatch stops the test and names the instruction.
+3. SystemVerilog assertions bound into the core (`verification/sva/cf_core_sc_sva.sv`) that check invariants every clock edge, independent of the program.
+4. Self-checking programs. Each directed program compares its own results and reports pass/fail in `a0`, so a program is also meaningful on its own on the reference model, and on future hardware.
+
+A fifth check verifies the verification: `scripts/mutation_smoke.py` inserts known bugs into the RTL one at a time and confirms the regression fails for each.
+
+## Why lock-step against a reference model
+
+Checking only final results (a checksum at the end of a program) finds bugs late and gives no clue where they happened. Lock-step checking finds the first instruction whose effect differs, which is usually the bug itself. The cost is that the reference model must be right. It is kept honest in two ways: it is written in a different style from the RTL, and every GCC-assembled directed program must pass its own self-checks on the model alone.
+
+## Test inventory
+
+### Directed programs (`verification/programs/asm/`, assembled by GCC)
+
+| Program | What it covers |
+|---|---|
+| `alu.S` | Every R-type and I-type ALU op; signed overflow; INT_MIN/INT_MAX compares; SLTIU with a sign-extended immediate; shift amounts 0, 31, 32, 33, and -1 (only the low 5 bits count); SRAI with 0 |
+| `branch.S` | All six branches taken and not taken; signed vs unsigned boundary values; equal operands for BGE/BGEU; a backward loop that must run exactly 5 times |
+| `jump.S` | JAL link value; JAL with rd = x0; JALR target and link; JALR clears bit 0; negative JALR offset; JALR with rd == rs1 (link written after the target is computed); call/return |
+| `mem.S` | LB/LH/LW/LBU/LHU at every legal offset with sign and zero extension; SB and SH write only their lanes; SH ignores the upper bits of rs2; negative offsets; load to x0; store then load the same word |
+| `upper.S` | LUI including 0xfffff and 0; AUIPC relative to its own address; writes to x0 from four instruction classes; FENCE as a no-op |
+
+### C program (`verification/programs/c/sort.c`)
+
+Insertion sort of 16 signed integers, a checksum, a byte/halfword packing check, and console output. Checks compiler-generated code (stack frames, calls, `-O2` scheduling), the C runtime start-up (`firmware/common/crt0.S`), .bss clearing, and the console register. The testbench also checks the console text.
+
+### Trap tests (generated in `verification/cocotb/test_core_sc.py`)
+
+Each is a NOP, the faulting instruction, then ECALL. The test passes only if the core halts with `trapped = 1` and the expected `trap_cause`, and the faulting instruction does not retire.
+
+| Test | Expected cause |
+|---|---|
+| all-zero word, all-ones word, CSRRW, ADD with bad funct7, SLLI with funct7 = 0100000, branch funct3 = 010, JALR funct3 = 001, FENCE.I | 2 (illegal instruction) |
+| LW at offset 1, LH at offset 3 | 4 (load address misaligned) |
+| SW at offset 2, SH at offset 1 | 6 (store address misaligned) |
+| JAL +6, JALR to 0x102, taken BEQ +6 | 0 (instruction address misaligned) |
+
+Two more tests check the opposite: EBREAK halts without a trap, and a not-taken branch with a misaligned offset does not trap.
+
+### Constrained-random programs (`verification/lib/random_program.py`)
+
+- 100 seeds by default (`CF_RANDOM_SEEDS` to change), 400 body instructions each (`CF_RANDOM_LEN`).
+- Prologue loads x1 to x29 with a mix of random and boundary values (0, 1, 0x7FF, 0x800, INT_MIN, INT_MAX, all ones, and others).
+- Instruction mix weights: R-type 25, I-type 20, loads 14, stores 12, branches 10, immediate shifts 8, LUI 4, AUIPC 3, JAL 2, JALR 2, FENCE 1.
+- 60% of register operands come from x0 to x7, so values are reused. This matters more once the pipeline has hazards.
+- rd = x0 about 5% of the time on purpose.
+- All loads and stores use x31 as the base (fixed at 0x8000) with offsets in a 4 KiB window, aligned to the access size.
+- Branches and jumps only go forward by 1 to 4 instructions, so every program terminates.
+- JALR targets have bit 0 set 30% of the time.
+- 10 extra seeds mix in misaligned offsets; those programs usually trap partway, and lock-step checks every instruction up to and including the trap.
+
+Each seed always produces the same program, so a failure is replayed by rerunning that seed.
+
+### Unit test
+
+`tb_alu.py` drives `cf_alu` directly: every op against every pair of 12 corner values (1,440 vectors) plus 20,000 random vectors.
+
+## Assertions
+
+| Property | Rule |
+|---|---|
+| `a_pc_aligned` | PC is always 4-byte aligned |
+| `a_halt_sticky` | Once halted, stays halted until reset |
+| `a_trap_implies_halt` | A trapped core is halted |
+| `a_pc_frozen_when_halted` | PC does not change while halted |
+| `a_no_write_when_halted` | No register write, load, or store while halted |
+| `a_no_write_on_trap` | A trapping instruction writes nothing |
+| `a_re_we_exclusive` | Never load and store in the same cycle |
+| `a_store_has_lanes` | A store enables at least one byte lane |
+| `a_x0_reads_zero_1/2` | Reading x0 on either port gives 0 |
+| `a_trace_no_x0` | The trace never reports a value written to x0 |
+| `a_progress` | When running and not trapping, an instruction retires every cycle |
+
+The SoC adds two immediate assertions: no access to unmapped addresses, and no fetch outside RAM.
+
+After the core halts, the testbench runs 8 more cycles to check that it stays halted, keeps its PC, and retires nothing. This also gives the halt-related assertions clock edges to evaluate.
+
+## Coverage requirements
+
+### Functional coverage
+
+Defined in `verification/lib/coverage_model.py`; `make coverage` writes `build/coverage/functional_coverage.md`. Required for milestone 1 sign-off: every bin hit at least once across the regression. The bins are:
+
+- every one of the 40 mnemonics retired
+- each branch both taken and not taken
+- each load and store width at every legal byte offset (20 bins)
+- every register as rd, rs1, and rs2 (96 bins)
+- rd == rs1 (read-then-overwrite)
+- a write to x0 that must be dropped
+- JALR with bit 0 of the target set
+- a taken backward branch
+- a negative value from LB or LH (sign extension)
+- shift by 0 and shift by 31
+- signed overflow on ADD and on SUB
+- each of the four trap causes
+
+### Code coverage
+
+Verilator line and toggle coverage, merged across all runs with `verilator_coverage`. Target: every uncovered point is either covered or explained. Points that cannot be covered in this design (default branches of complete case statements, function bodies that Verilator inlines) are listed in RESULTS.md.
+
+### Mutation check
+
+Every mutant in `scripts/mutation_smoke.py` must be caught. A surviving mutant is either a test gap (add a test) or an equivalent mutant (prove it and remove it).
+
+## Expected behaviour summary
+
+| Situation | Expected |
+|---|---|
+| Reset | PC = 0, all registers 0, not halted |
+| Normal instruction | Retires in one cycle; CPI = 1.0 |
+| Write to x0 | Dropped; x0 still reads 0 |
+| ECALL or EBREAK | Retires, then the core halts |
+| Illegal instruction | Halt, trapped = 1, cause 2; nothing written |
+| Misaligned load/store | Halt, cause 4 or 6; memory and registers unchanged |
+| Taken jump or branch to a non-multiple of 4 | Halt, cause 0; no link register write |
+| Store to 0x1000_0000 | Low byte appears on the console output |
+| Access to an unmapped address | Simulation `$error` |
+
+## Failure modes to watch for
+
+These are the bugs that single-cycle RV32I cores most often ship with. Each has at least one test or assertion aimed at it.
+
+- B-type and J-type immediates assembled in the wrong bit order. The bits are scrambled in the encoding so the sign bit is always bit 31.
+- SRA implemented as SRL, or `$signed` lost inside an expression so Verilog evaluates it unsigned.
+- Shifts using 6 bits of the shift amount instead of 5.
+- SLTIU comparing against a zero-extended immediate instead of a sign-extended one.
+- Treating bit 30 as SUB for ADDI (it is part of the immediate there).
+- LB/LH not sign-extending, or LBU/LHU sign-extending.
+- SB/SH writing the whole word instead of one or two lanes.
+- JALR not clearing bit 0, or writing the link register before reading rs1 when rd == rs1.
+- AUIPC adding to pc + 4 instead of pc.
+- Branch comparisons done unsigned for BLT/BGE or signed for BLTU/BGEU.
+- x0 becoming writable.
+- A trapping instruction still writing its destination register or memory.
+- The core continuing to fetch after ECALL.
+
+## How to add a test
+
+- Directed: add `verification/programs/asm/<name>.S` using the `CHECK(reg, value)` macro, then add `<name>` to `DIRECTED` in `test_core_sc.py`.
+- Trap: add an entry to `TRAPS` in `test_core_sc.py`.
+- Coverage bin: add it to `all_bins()` and `sample()` in `coverage_model.py`.
+- Mutant: add a tuple to `MUTANTS` in `scripts/mutation_smoke.py`.
+
+## Not yet covered
+
+- The official RISC-V architectural tests (riscv-arch-test) and riscv-tests. Both expect CSR support to signal pass/fail, so they need Zicsr or a custom environment.
+- Formal verification of the assertions (for example with SymbiYosys).
+- Each assertion being shown to fire on its own. So far one deliberately false property was shown to abort the simulation; the real properties have only been shown to pass.
+- Backward random branches and loops.
+- Reset in the middle of a program.
