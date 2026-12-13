@@ -2,7 +2,99 @@
 
 Every number here came from a command that was actually run, with the tool versions listed. If you rerun something and get a different number, replace the entry and note the date and machine. Anything not measured yet is in the "Not measured" section at the bottom, not here.
 
-## Run environment (2026-12-10)
+## Milestone 2: five-stage pipeline (2026-12-13)
+
+Same container and tool versions as above. All commands below were run after the pipeline was added, so the milestone 1 numbers in this section supersede the older ones further down where they differ.
+
+### Lint
+
+`make lint` runs Verilator `-Wall --assert` on the SoC with each core (`PIPELINED=0` and `PIPELINED=1`), RTL plus both assertion files: no warnings, no errors.
+
+### Regression (`make coverage`)
+
+273 passed, 0 failed, in 1 min 55 s wall time (includes building both cores with coverage instrumentation).
+
+| Group | Per core | Both cores |
+|---|---:|---:|
+| Directed assembly (alu, branch, jump, mem, upper, hazards) | 6 | 12 |
+| C program (sort.c) | 1 | 2 |
+| Trap tests (now with a store in the shadow of each fault, and two misaligned stores aimed at the console) | 17 | 34 |
+| EBREAK halt, not-taken misaligned branch | 2 | 4 |
+| Constrained-random, seeds 0 to 99 | 100 | 200 |
+| Constrained-random with misaligned accesses, 10 seeds | 10 | 20 |
+| ALU unit test | | 1 |
+| Total | | 273 |
+
+### Cycles per instruction (`make cpi`)
+
+| Program | Instructions | Single-cycle cycles | Single-cycle CPI | Pipeline cycles | Pipeline CPI | Load-use stalls | Redirects |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| alu.S | 164 | 164 | 1.000 | 168 | 1.024 | 0 | 0 |
+| branch.S | 66 | 66 | 1.000 | 100 | 1.515 | 0 | 15 |
+| jump.S | 44 | 44 | 1.000 | 64 | 1.455 | 0 | 8 |
+| mem.S | 106 | 106 | 1.000 | 110 | 1.038 | 0 | 0 |
+| upper.S | 48 | 48 | 1.000 | 52 | 1.083 | 0 | 0 |
+| hazards.S | 142 | 142 | 1.000 | 176 | 1.239 | 10 | 10 |
+| sort.c (`-O2`) | 848 | 848 | 1.000 | 1,162 | 1.370 | 20 | 145 |
+
+Across all 106 programs that halt normally (the table plus the 100 random programs, 41,628 instructions in total): single-cycle CPI 1.000, pipeline CPI 1.162.
+
+Every pipeline row satisfies cycles = instructions + 4 + stalls + 2 x redirects. The 4 is the pipeline fill. Cycles are counted from reset release to the cycle the last instruction retires.
+
+CPI alone does not say which core is faster. That needs the clock period of each after place and route, which has not been measured.
+
+### Coverage
+
+| | Single-cycle | Pipeline |
+|---|---|---|
+| Functional bins | 181 / 181 | 181 / 181 |
+| Verilator line + toggle | 340 / 353 (96%) | 441 / 454 (97%) |
+
+The uncovered points are the same kind as before: default branches of complete case statements, the inlined `f3_to_alu` function, the `initial` block in `cf_mem`, and the `trap_cause` port. The last one is now explained: trap causes are 0, 2, 4 and 6, so bit 3 of `trap_cause` never toggles. That confirms the earlier guess about the declaration line.
+
+The functional coverage bins are the same for both cores and do not yet include pipeline-specific events (forwarding path used, stall, flush). Those are counted by the testbench but are not bins yet; see VERIFICATION_PLAN.md.
+
+### Mutation check
+
+27 of 27 mutants caught: the 13 from milestone 1 plus 14 aimed at the pipeline.
+
+| Pipeline mutant | Caught by |
+|---|---|
+| no EX/MEM forwarding for rs1 | pipe alu |
+| no EX/MEM forwarding for rs2 | pipe alu |
+| no MEM/WB forwarding for rs1 | pipe branch |
+| no MEM/WB forwarding for rs2 | pipe upper |
+| forwarding priority swapped | pipe jump |
+| forwarding from x0 | pipe hazards |
+| no WB to ID bypass | pipe alu |
+| no load-use stall | pipe hazards |
+| load-use stall ignores rs2 | pipe hazards |
+| no flush on redirect | pipe branch |
+| flush leaves ID/EX valid | pipe alu |
+| fetch keeps going after a halt or trap | pipe alu |
+| trapping store reaches memory (both gates removed) | trap store_sw_misaligned_console |
+| branch target computed from the wrong PC | pipe branch |
+
+Removing only one of the two store gates is an equivalent mutant; the other gate still blocks the store. The first version of the trapping-store mutant survived for a different reason too: no test could see a store that should not have happened. Two trap tests now aim the misaligned store at the console, and every trap test has a console store right after the fault.
+
+The full mutation run was interrupted after 20 mutants when the build environment restarted. The remaining 7 were rerun one at a time with `--only`. The interrupted run left one RTL file mutated; it was found and restored before any other result was taken, and the script now keeps a backup and restores it automatically.
+
+### Synthesis (`make synth`, cores only, no memories, no place and route)
+
+| | Single-cycle | Pipeline |
+|---|---:|---:|
+| Generic cells | 6,425 | 8,503 |
+| iCE40 SB_LUT4 | 3,068 | 3,285 |
+| iCE40 SB_CARRY | 154 | 182 |
+| iCE40 flip-flops (all SB_DFF* types) | 1,057 | 1,720 |
+
+The single-cycle numbers are slightly lower than the milestone 1 run (6,447 cells, 3,079 LUTs) because its port list changed (`ret_trap`, debug outputs) when it was made to share the SoC. The pipeline has 663 more flip-flops, which is roughly the size of its four stage registers.
+
+## Milestone 1 results
+
+These are the numbers from 2026-12-10, before the pipeline existed. They describe the single-cycle core as it was then.
+
+### Run environment (2026-12-10)
 
 Cloud Linux container, Ubuntu 24.04.5. Not yet rerun on a local machine.
 
@@ -16,11 +108,11 @@ Cloud Linux container, Ubuntu 24.04.5. Not yet rerun on a local machine.
 | Yosys (Ubuntu package) | 0.33, installed but cannot parse the RTL (no support for `module m import pkg::*;`) |
 | GTKWave | not installed in the container (GUI tool) |
 
-## Lint
+### Lint
 
 `make lint` (Verilator `--lint-only -Wall --assert`, RTL plus SVA): no warnings, no errors.
 
-## Regression (`make coverage`, milestone 1, single-cycle core)
+### Regression (`make coverage`, milestone 1, single-cycle core)
 
 134 passed, 0 failed, in 38.0 s wall time.
 
@@ -38,7 +130,7 @@ Every core-level test ran in lock-step against the reference model, with all ass
 
 Earlier in development, a 200-seed random run (`CF_RANDOM_SEEDS=200`) also passed (234 tests), but that was before a change to the random generator, so it is not counted here.
 
-### Cycles and instructions (directed and C programs)
+#### Cycles and instructions (directed and C programs)
 
 | Program | Instructions retired | CPI |
 |---|---:|---:|
@@ -51,13 +143,13 @@ Earlier in development, a 200-seed random run (`CF_RANDOM_SEEDS=200`) also passe
 
 CPI is 1.0 by construction in a single-cycle core; the testbench confirmed one retirement per cycle (`a_progress` assertion and the retired count). The testbench log reports one more cycle than instructions because it counts the cycle in which it observes the halt.
 
-## Coverage
+### Coverage
 
-### Functional coverage (`build/coverage/functional_coverage.md`)
+#### Functional coverage (`build/coverage/functional_coverage.md`)
 
 181 of 181 bins hit (100%), merged over 133 core-level runs. Bin definitions are in `verification/lib/coverage_model.py`. This measures what the stimulus exercised; see VERIFICATION_PLAN.md for what it does not cover.
 
-### Verilator code coverage (line + toggle, merged with `verilator_coverage`)
+#### Verilator code coverage (line + toggle, merged with `verilator_coverage`)
 
 333 of 346 points (96.0%). The 13 uncovered points, from `build/coverage/annotated/`:
 
@@ -71,7 +163,7 @@ CPI is 1.0 by construction in a single-cycle core; the testbench confirmed one r
 
 The function-inlining, `initial` block, and declaration-line explanations are guesses and should be checked.
 
-## Mutation check (`make mutation`)
+### Mutation check (`make mutation`)
 
 13 of 13 mutants caught, 1 min 42 s.
 
@@ -93,11 +185,11 @@ The function-inlining, `initial` block, and declaration-line explanations are gu
 
 The first mutation run, before fixes, had 3 survivors: the shift-amount mutant (fixed by adding shift-by-32 and shift-by-minus-1 checks to `alu.S`), the halt mutant (fixed by checking 8 cycles after halt), and "x0 writable", which turned out to be an equivalent mutant because the register file has no x0 storage. It was replaced with two mutants that do change behaviour.
 
-## Assertion sanity check
+### Assertion sanity check
 
-A deliberately false property (`pc == 0`) was added temporarily. The simulation stopped with `Assertion failed in cf_soc_sc.u_core.u_sva.a_bogus` and the test failed. This shows that SVA failures abort the run. It does not show that each real property can fire; that is an open task in HUMAN_TESTING.md section 5c.
+A deliberately false property (`pc == 0`) was added temporarily. The simulation stopped with `Assertion failed in cf_soc_sc.u_core.u_sva.a_bogus` (the SoC was still called `cf_soc_sc` then) and the test failed. This shows that SVA failures abort the run. It does not show that each real property can fire; that is an open task in HUMAN_TESTING.md section 5c.
 
-## Synthesis (`make synth`, core only, no memories)
+### Synthesis (`make synth`, core only, no memories)
 
 Logic synthesis only. No place and route, so no timing and no Fmax.
 
@@ -136,6 +228,7 @@ The 992 reset flip-flops are the 31 x 32-bit register file. Because the register
 - Maximum clock frequency (needs place and route)
 - FPGA resource use after implementation
 - Anything on physical hardware
+- Fmax of either core, so no wall-clock comparison between them
 - Docker image build (the container had no Docker daemon; the Dockerfile is untested)
 - GitHub Actions run (the workflow file has not run yet)
 - Any result on a local machine (WSL2)

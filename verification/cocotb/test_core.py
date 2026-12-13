@@ -1,13 +1,18 @@
-"""pytest entry point for the single-cycle core regression.
+"""pytest entry point for the CoreForge regression.
 
-    pytest verification/cocotb -v                 # full regression
-    pytest verification/cocotb -k directed        # just the directed tests
+Every core-level test runs twice, once per core:
+    [sc]   single-cycle core (milestone 1)
+    [pipe] five-stage pipelined core (milestone 2)
+
+    pytest verification/cocotb -v                   # full regression
+    pytest verification/cocotb -k "pipe"            # pipelined core only
+    pytest verification/cocotb -k "directed"        # just the directed tests
     CF_RANDOM_SEEDS=500 pytest verification/cocotb -k random
-    CF_WAVES=1 pytest verification/cocotb -k "directed and mem"   # dump waves
+    CF_WAVES=1 pytest verification/cocotb -k "directed and mem and pipe"   # dump waves
 
 Each program runs in its own simulator process (fresh memory, fresh state).
-Per-run artefacts go to build/sim/<test-name>/: results.xml, sim log,
-coverage JSON, and dump.vcd when CF_WAVES=1.
+Per-run artefacts go to build/sim/<core>/<test-name>/: sim log, coverage
+JSON, cycle statistics, and dump.vcd when CF_WAVES=1.
 """
 
 from __future__ import annotations
@@ -39,10 +44,12 @@ os.environ["PYTHONPATH"] = os.pathsep.join(
     [str(Path(__file__).parent)] + [p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p])
 
 RTL = [ROOT / p for p in (ROOT / "scripts" / "rtl_files.txt").read_text().split()]
-SVA = [ROOT / "verification" / "sva" / "cf_core_sc_sva.sv"]
+SVA = [ROOT / "verification" / "sva" / "cf_core_sc_sva.sv",
+       ROOT / "verification" / "sva" / "cf_core_pipe_sva.sv"]
+CORES = {"sc": 0, "pipe": 1}
 
 
-def _build(toplevel: str, sources, build_dir: Path):
+def _build(toplevel: str, sources, build_dir: Path, parameters=None):
     runner = get_runner("verilator")
     args = ["--assert", "-Wno-fatal", "--x-assign", "unique", "--x-initial", "unique"]
     if WAVES:
@@ -56,13 +63,21 @@ def _build(toplevel: str, sources, build_dir: Path):
         build_args=args,
         waves=WAVES,
         always=False,
+        parameters=parameters or {},
     )
     return runner
 
 
-@pytest.fixture(scope="session")
-def soc_runner():
-    return _build("cf_soc_sc", RTL + SVA, BUILD / "verilator_soc" / ("waves" if WAVES else "nowaves"))
+_RUNNERS: dict = {}
+
+
+@pytest.fixture(scope="session", params=list(CORES))
+def soc_runner(request):
+    core = request.param
+    if core not in _RUNNERS:
+        build_dir = BUILD / "verilator_soc" / f"{core}_{'waves' if WAVES else 'nowaves'}"
+        _RUNNERS[core] = (core, _build("cf_soc", RTL + SVA, build_dir, {"PIPELINED": CORES[core]}))
+    return _RUNNERS[core]
 
 
 @pytest.fixture(scope="session")
@@ -77,21 +92,23 @@ def write_hex(path: Path, words) -> Path:
     return path
 
 
-def run_program(runner, name: str, hex_path: Path, expect: str = "pass",
+def run_program(core_runner, name: str, hex_path: Path, expect: str = "pass",
                 console: str | None = None, max_cycles: int = 200000):
-    test_dir = SIM / name
+    core, runner = core_runner
+    test_dir = SIM / core / name
     test_dir.mkdir(parents=True, exist_ok=True)
     env = {
         "CF_HEX": str(hex_path),
         "CF_EXPECT": expect,
         "CF_MAX_CYCLES": str(max_cycles),
         "CF_COV_OUT": str(test_dir / "func_cov.json"),
+        "CF_STATS_OUT": str(test_dir / "stats.json"),
     }
     if console:
         env["CF_CONSOLE"] = console
     results = runner.test(
-        hdl_toplevel="cf_soc_sc",
-        test_module="tb_core_sc",
+        hdl_toplevel="cf_soc",
+        test_module="tb_core",
         test_dir=str(test_dir),
         test_args=["+verilator+rand+reset+2", "+verilator+seed+1"],
         plusargs=[f"+HEX={hex_path}"],
@@ -114,7 +131,7 @@ def _check_results(results_xml):
 # ---------------------------------------------------------------------------
 # Directed programs (assembled by GCC from verification/programs/)
 # ---------------------------------------------------------------------------
-DIRECTED = ["alu", "branch", "jump", "mem", "upper"]
+DIRECTED = ["alu", "branch", "jump", "mem", "upper", "hazards"]
 
 
 @pytest.mark.parametrize("name", DIRECTED)
@@ -142,6 +159,10 @@ TRAPS = {
     "load_lh_misaligned": (enc.li(5, 0x8003) + [enc.load("lh", 6, 5, 0)], 4),
     "store_sw_misaligned": (enc.li(5, 0x8002) + [enc.store("sw", 6, 5, 0)], 6),
     "store_sh_misaligned": (enc.li(5, 0x8001) + [enc.store("sh", 6, 5, 0)], 6),
+    # Misaligned stores aimed at the console: if the store leaked out, the
+    # console would print and the test would fail.
+    "store_sw_misaligned_console": (enc.li(5, 0x1000_0002) + [enc.store("sw", 29, 5, 0)], 6),
+    "store_sh_misaligned_console": (enc.li(5, 0x1000_0001) + [enc.store("sh", 29, 5, 0)], 6),
     "jal_misaligned": ([enc.jal(1, 6)], 0),
     "jalr_misaligned": (enc.li(5, 0x102) + [enc.jalr(1, 5, 0)], 0),
     "branch_misaligned": ([enc.branch("beq", 0, 0, 6)], 0),
@@ -151,7 +172,13 @@ TRAPS = {
 @pytest.mark.parametrize("name", list(TRAPS))
 def test_trap(soc_runner, name):
     words, cause = TRAPS[name]
-    hex_path = write_hex(BUILD / "trap_programs" / f"{name}.hex", [enc.NOP] + words + [enc.ECALL])
+    # x28 = console address, x29 = 'X'. The store after the faulting
+    # instruction must never happen: if it does, the console output differs
+    # from the reference model's and the test fails.
+    prologue = enc.li(28, 0x1000_0000) + enc.li(29, ord("X"))
+    shadow = [enc.store("sb", 29, 28, 0)]
+    hex_path = write_hex(BUILD / "trap_programs" / f"{name}.hex",
+                         prologue + [enc.NOP] + words + shadow + [enc.ECALL])
     run_program(soc_runner, f"trap_{name}", hex_path, expect=f"trap:{cause}")
 
 

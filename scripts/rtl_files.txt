@@ -6,5 +6,6 @@ rtl/core/cf_branch_unit.sv
 rtl/core/cf_regfile.sv
 rtl/core/cf_lsu.sv
 rtl/core/cf_core_sc.sv
+rtl/core/cf_core_pipe.sv
 rtl/soc/cf_mem.sv
-rtl/soc/cf_soc_sc.sv
+rtl/soc/cf_soc.sv

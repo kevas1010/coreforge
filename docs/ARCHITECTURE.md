@@ -1,6 +1,6 @@
 # CoreForge architecture
 
-This document covers milestone 1, the single-cycle RV32I core. Later milestones (pipeline, FPGA, accelerator) will add sections here as they land. Everything below describes the RTL as it exists in `rtl/`.
+This document covers milestone 1, the single-cycle RV32I core (`cf_core_sc`), and milestone 2, the five-stage pipelined core (`cf_core_pipe`). Both implement the same ISA, share the decoder, immediate generator, register file, ALU, branch unit and LSU, and plug into the same SoC (`cf_soc`, selected with the `PIPELINED` parameter). The single-cycle sections come first because the pipeline section builds on them. Everything below describes the RTL as it exists in `rtl/`.
 
 Primary reference: The RISC-V Instruction Set Manual, Volume I: Unprivileged ISA, chapter 2 (RV32I Base Integer Instruction Set) and the "RV32/64G Instruction Set Listings" table near the end of the manual. Trap cause numbers come from Volume II (Privileged Architecture), table "Machine cause register (mcause) values". Section numbers drift between manual releases, so look up the chapter titles if a number does not match your copy.
 
@@ -55,7 +55,7 @@ Not implemented yet: Zicsr (CSR instructions), Zifencei (FENCE.I), M-mode trap e
                 +-------------------------------------------------------------+
 ```
 
-`cf_soc_sc` wraps the core with a memory model (`cf_mem`) and a console register. Only the SoC is simulated as a whole; the core alone is what gets synthesized.
+`cf_soc` wraps a core with a memory model (`cf_mem`) and a console register. Only the SoC is simulated as a whole; the core alone is what gets synthesized.
 
 ## Files
 
@@ -70,7 +70,8 @@ Not implemented yet: Zicsr (CSR instructions), Zifencei (FENCE.I), M-mode trap e
 | `rtl/core/cf_lsu.sv` | Byte enables, store lane replication, load extraction and extension, alignment check |
 | `rtl/core/cf_core_sc.sv` | Top of the core: wiring, next-PC, trap logic, retirement trace |
 | `rtl/soc/cf_mem.sv` | Simulation memory, one array with an instruction port and a data port |
-| `rtl/soc/cf_soc_sc.sv` | Core plus memory plus console, address decode, bus sanity checks |
+| `rtl/core/cf_core_pipe.sv` | Five-stage pipelined core: stage registers, forwarding, hazard unit |
+| `rtl/soc/cf_soc.sv` | Either core plus memory plus console, address decode, bus sanity checks |
 
 ## How one instruction executes
 
@@ -171,10 +172,98 @@ The core exports what each instruction did: PC, instruction word, destination re
 
 `verification/sva/cf_core_sc_sva.sv` is attached with `bind`, so the RTL files contain no verification code and the synthesis flow never sees it.
 
+## Milestone 2: five-stage pipeline
+
+### Stages
+
+```
+        +------+     +------+     +------+     +------+     +------+
+ pc --> |  IF  | --> |  ID  | --> |  EX  | --> | MEM  | --> |  WB  |
+        +------+     +------+     +------+     +------+     +------+
+        fetch        decode,      forward,     data         reg write,
+                     imm, reg     ALU, branch, memory       retire,
+                     read +       target, trap              halt
+                     WB bypass    detection
+                         ^            |  ^  ^                  |
+                         |            |  |  +-- MEM/WB fwd ----+
+                         |            |  +----- EX/MEM fwd
+                         +------------+-- redirect / flush (2 cycles)
+```
+
+Each arrow between stages is a pipeline register (`if_id`, `id_ex`, `ex_mem`, `mem_wb`), written as a packed struct with a `valid` bit. A register with `valid = 0` is a bubble.
+
+| Stage | Work |
+|---|---|
+| IF | `imem_addr = pc`. The instruction is latched into `if_id` with its PC. |
+| ID | Decoder and immediate generator (the same modules as milestone 1). Register file read, with a bypass from WB. Works out whether the instruction really reads rs1 and rs2 (`uses_rs1`, `uses_rs2`). |
+| EX | Forwarding muxes, ALU, branch comparator, branch/jump target, next PC, and every trap check. Redirects fetch on a taken branch or jump. |
+| MEM | Data memory access through the LSU. Loads finish here; stores write on the clock edge at the end of MEM. |
+| WB | Register file write, retirement trace (`ret_*`), and halt. |
+
+### Data hazards
+
+| Producer distance | How the value gets to the consumer |
+|---|---|
+| 1 (producer in MEM when consumer is in EX) | EX/MEM to EX forwarding |
+| 2 (producer in WB) | MEM/WB to EX forwarding |
+| 3 (producer writing the register file while consumer is in ID) | WB to ID bypass, since the register file is written at the end of the cycle |
+| 4 or more | Normal register read |
+| Load followed immediately by a use | One-cycle stall, then MEM/WB forwarding |
+
+When both forwarding sources match, the EX/MEM one wins because it is the younger write. Forwarding from x0 is blocked, so `addi x0, x0, 5` followed by a read of x0 still sees 0.
+
+The load-use check only fires when the instruction in ID actually reads the register. A LUI or JAL after a load never stalls, even if the bits where rs1 would be happen to match.
+
+### Control hazards
+
+Fetch always predicts "not taken" and keeps going at pc + 4. Branches and jumps resolve in EX. On a taken branch, JAL, or JALR, the core loads the target into the PC and turns the two younger instructions (in IF/ID and ID/EX) into bubbles. The penalty is 2 cycles per redirect. There is no branch predictor.
+
+### Traps, ECALL and EBREAK
+
+All trap checks happen in EX: illegal instruction (flagged by the decoder in ID and carried along), misaligned jump target, and misaligned load or store. ECALL and EBREAK are also acted on in EX. When EX holds one of these:
+
+1. Everything younger (IF/ID, ID/EX) is flushed and `fetch_stop` is set, so nothing new enters the pipeline.
+2. The instruction moves on with its write enables cleared (for a trap). The store path has a second, independent gate (`mem_active` checks `!ex_mem.trap`), so a trapping store can never reach memory even if one gate were broken.
+3. Older instructions already in MEM and WB complete normally.
+4. When the instruction reaches WB the core halts. ECALL/EBREAK retire first; a trapping instruction does not retire, and `ret_trap` reports it.
+
+This makes traps precise: every older instruction has completed, and no younger one has changed anything.
+
+### Cost of each cycle lost
+
+On a program that halts normally, the pipelined core takes `instructions + 4 + stalls + 2 x redirects` cycles. The 4 is the time to fill the pipeline before the first instruction reaches WB. This formula matches every measured program in RESULTS.md.
+
+### Pipeline design decisions
+
+#### Resolve branches in EX, not ID
+
+Resolving in ID would cut the penalty to 1 cycle, but the comparator in ID would need its own forwarding paths (from EX/MEM and MEM/WB, plus a stall when the branch depends on an ALU result one instruction ahead). Resolving in EX reuses the forwarding muxes that already exist. Measured cost: about 25% of all cycles in `sort.c` are redirect penalties (145 redirects x 2 = 290 cycles out of 1,162). Moving JAL resolution to ID is the cheapest improvement: JAL needs no register, so it can redirect from ID with no extra forwarding. This decision is still open.
+
+#### Predict not-taken, no branch predictor
+
+Simplest correct choice. Loops pay 2 cycles on every taken backward branch. A static "backward taken, forward not taken" rule, or a small BTB, would be the next steps once there is a benchmark that shows how much they help.
+
+#### Traps detected in one place (EX)
+
+Every exception and the halt instructions go through one flush path in one stage, so there is only one ordering rule to get right. The cost is that an illegal instruction found in ID waits one cycle before it takes effect, which does not matter for correctness.
+
+#### Same memory model as milestone 1
+
+Fetch and the MEM stage both read the memory combinationally. This keeps the two cores directly comparable and let the whole testbench be reused unchanged. It is still not BRAM-friendly. The natural FPGA fix for a pipeline is synchronous memory: present the address one stage early (the PC for IF, the address at the end of EX for MEM) so the data arrives in the right stage. That is planned for the FPGA milestone.
+
+#### `uses_rs1` and `uses_rs2` computed in ID
+
+Without them the hazard unit would stall on false dependencies (U-type and J-type instructions have immediate bits where rs1 and rs2 would be). They also let an assertion check that a load result is never forwarded from EX/MEM for an operand that is actually used.
+
+#### Retirement from WB, with bubbles skipped
+
+The trace comes from MEM/WB, so it describes instructions in program order exactly as the single-cycle core does, just later. The testbench skips cycles with no retirement and compares the rest against the reference model. That is why the same lock-step test, the same programs, and the same coverage model work on both cores.
+
 ## Known limitations
 
 - No CSRs, no trap handler, no interrupts.
 - FENCE is a no-op. That is correct for this single in-order hart with no caches, but will need revisiting if a cache or DMA engine is added.
 - The memory model is simulation-only (combinational read).
 - Unmapped accesses are flagged in simulation only. Hardware would need a bus error response.
-- No performance counters yet (cycle, instret). Planned for the benchmarking milestone.
+- No performance counters yet (cycle, instret) visible to software. The testbench counts cycles, stalls and redirects from outside. Counters for software are planned for the benchmarking milestone.
+- The pipeline has no branch prediction, and branches and jumps resolve in EX (2-cycle penalty).

@@ -1,9 +1,11 @@
-"""cocotb testbench for the single-cycle core (cf_soc_sc).
+"""cocotb testbench for both CoreForge cores (top level cf_soc).
 
 One generic test, `lockstep`, runs whatever program the runner loaded with
-+HEX=<file>. Every cycle it compares the RTL retirement trace against the
-Python reference model. Settings come from environment variables that
-test_core_sc.py sets for each program:
++HEX=<file>. Every cycle in which an instruction retires, it compares the RTL retirement
+trace against the Python reference model. Cycles with no retirement (pipeline
+bubbles) are skipped, so the same test works for the single-cycle and the
+pipelined core. Settings come from environment variables that
+test_core.py sets for each program:
 
   CF_HEX          program image (same file the RTL loaded)
   CF_EXPECT       "pass"     program must end with ECALL and a0 == 0
@@ -13,10 +15,12 @@ test_core_sc.py sets for each program:
   CF_MAX_CYCLES   cycle budget (default 200000)
   CF_COV_OUT      optional path for this run's functional coverage JSON
   CF_CONSOLE      optional expected console text (substring match)
+  CF_STATS_OUT    optional path for cycle/instruction/stall counts (JSON)
 """
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 from pathlib import Path
@@ -63,6 +67,8 @@ async def lockstep(dut):
 
     retired = 0
     trap_seen = None
+    stalls = 0
+    flushes = 0
     for cycle in range(max_cycles):
         # Sample mid-cycle, once all combinational logic has settled
         # (ReadOnly), before the rising edge that commits the instruction.
@@ -72,6 +78,8 @@ async def lockstep(dut):
 
         if int(dut.console_valid.value):
             console.append(int(dut.console_data.value))
+        stalls += int(dut.stall_load_use.value)
+        flushes += int(dut.flush_redirect.value)
 
         regs_before = list(iss.regs)
         if int(dut.ret_valid.value):
@@ -90,31 +98,35 @@ async def lockstep(dut):
                         f"({ref.mnemonic}): {port} RTL=0x{got:x} REF=0x{want:x}")
             cov.sample(ref, regs_before)
             retired += 1
-        else:
-            # The RTL holds ret_valid low only when the current instruction
-            # traps. The reference model must agree, with the same cause.
+        elif int(dut.ret_trap.value):
+            # The RTL says the oldest instruction traps. The reference model
+            # must agree, on the same instruction and with the same cause.
             try:
                 ref = iss.step()
                 raise AssertionError(
-                    f"cycle {cycle}: RTL did not retire pc=0x{ref.pc:08x} "
-                    f"({ref.mnemonic}) but the reference model did")
+                    f"cycle {cycle}: RTL trapped at pc=0x{int(dut.ret_pc.value):08x} "
+                    f"but the reference model retired {ref.mnemonic} at pc=0x{ref.pc:08x}")
             except Trap as t:
+                assert t.pc == int(dut.ret_pc.value), \
+                    f"trap pc mismatch: RTL=0x{int(dut.ret_pc.value):08x} REF=0x{t.pc:08x}"
                 trap_seen = t.cause
                 cov.sample_trap(t.cause)
+        # else: a pipeline bubble, nothing retires this cycle
         await FallingEdge(dut.clk)
     else:
         raise AssertionError(f"no halt within {max_cycles} cycles")
+    cycles = cycle
 
     # Run a few more cycles after the halt: the core must stay halted, keep
     # its PC, and retire nothing. This also gives the SVA properties clock
     # edges to check the halted state.
-    halt_pc = int(dut.u_core.pc.value)
+    halt_pc = int(dut.dbg_pc.value)
     for _ in range(8):
         await FallingEdge(dut.clk)
         await ReadOnly()
         assert int(dut.halted.value), "core left the halted state without reset"
         assert not int(dut.ret_valid.value), "core retired an instruction while halted"
-        assert int(dut.u_core.pc.value) == halt_pc, "PC changed while halted"
+        assert int(dut.dbg_pc.value) == halt_pc, "PC changed while halted"
 
     # Final status checks.
     rtl_trapped = int(dut.trapped.value)
@@ -146,5 +158,12 @@ async def lockstep(dut):
     if os.environ.get("CF_COV_OUT"):
         cov.save(os.environ["CF_COV_OUT"])
 
-    dut._log.info("retired %d instructions in %d cycles, console=%r",
-                  retired, cycle + 1, console.decode(errors="replace"))
+    # `cycles` counts clock cycles from reset release up to and including
+    # the cycle in which the last instruction retired.
+    stats = {"retired": retired, "cycles": cycles, "load_use_stalls": stalls,
+             "redirect_flushes": flushes}
+    if os.environ.get("CF_STATS_OUT"):
+        Path(os.environ["CF_STATS_OUT"]).write_text(json.dumps(stats))
+    dut._log.info("retired %d instructions in %d cycles (CPI %.3f), %d load-use stalls, "
+                  "%d redirects, console=%r", retired, cycles, cycles / max(retired, 1),
+                  stalls, flushes, console.decode(errors="replace"))

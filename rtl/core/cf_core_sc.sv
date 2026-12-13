@@ -46,6 +46,7 @@ module cf_core_sc
 
   // retirement trace (verification only)
   output logic        ret_valid,
+  output logic        ret_trap,     // current instruction traps (never retires)
   output logic [31:0] ret_pc,
   output logic [31:0] ret_insn,
   output logic [4:0]  ret_rd,       // 0 when nothing is written
@@ -54,7 +55,11 @@ module cf_core_sc
   output logic [31:0] ret_mem_addr,
   output logic [3:0]  ret_mem_rmask,
   output logic [3:0]  ret_mem_wmask,
-  output logic [31:0] ret_mem_wdata
+  output logic [31:0] ret_mem_wdata,
+
+  // performance / debug (always 0 here; the pipelined core drives them)
+  output logic        stall_load_use,
+  output logic        flush_redirect
 );
 
   // ---------------------------------------------------------------------------
@@ -249,6 +254,9 @@ module cf_core_sc
   assign writes_rd = reg_write && (rd_addr != 5'd0);
 
   assign ret_valid     = commit;
+  assign ret_trap      = !rst && !halted && trap_now;
+  assign stall_load_use = 1'b0;
+  assign flush_redirect = 1'b0;
   assign ret_pc        = pc;
   assign ret_insn      = instr;
   assign ret_rd        = writes_rd ? rd_addr  : 5'd0;

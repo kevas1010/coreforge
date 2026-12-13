@@ -1,0 +1,11 @@
+# Needs a Yosys build with the slang SystemVerilog frontend (read_slang),
+# e.g. `pip install yowasp-yosys` then `yowasp-yosys -s <this file>`.
+# Yosys 0.33 from Ubuntu 24.04 cannot parse `module m import pkg::*;`.
+# Lattice iCE40 mapping of the five-stage pipelined core (logic synthesis only, no
+# place and route, so no timing). Gives an LUT/flip-flop estimate.
+#
+# Run from the repository root:  yosys -s synthesis/yosys/synth_core_pipe_ice40.ys
+read_slang --threads 1 -D SYNTHESIS --top cf_core_pipe rtl/core/cf_pkg.sv rtl/core/cf_decoder.sv rtl/core/cf_imm_gen.sv rtl/core/cf_alu.sv rtl/core/cf_branch_unit.sv rtl/core/cf_regfile.sv rtl/core/cf_lsu.sv rtl/core/cf_core_pipe.sv
+hierarchy -check -top cf_core_pipe
+synth_ice40 -top cf_core_pipe
+tee -o build/synth/core_pipe_ice40_stat.txt stat

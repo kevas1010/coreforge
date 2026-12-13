@@ -1,6 +1,6 @@
 # Project status
 
-Last updated: 2026-12-10. States used below:
+Last updated: 2026-12-13. States used below:
 
 - done: implemented and checked by a command that was run, with the result in RESULTS.md
 - unverified: written but never run, or run only partly
@@ -16,7 +16,7 @@ Last updated: 2026-12-10. States used below:
 | Simulation SoC with RAM and console | done | `rtl/soc/` |
 | Verilator lint clean with `-Wall` | done | |
 | Python reference model (ISS) | done | `reference_model/rv32i_iss.py` |
-| Lock-step cocotb testbench | done | `verification/cocotb/tb_core_sc.py` |
+| Lock-step cocotb testbench | done | `verification/cocotb/tb_core.py` |
 | Directed assembly tests (5) | done | |
 | C test program with start-up code | done | `firmware/common/`, `verification/programs/c/` |
 | Trap tests (17) | done | |
@@ -33,18 +33,37 @@ Last updated: 2026-12-10. States used below:
 | GitHub Actions workflow | unverified | has not run yet |
 | Run everything under WSL2 | todo | HUMAN_TESTING sections 1 and 2 |
 
+## Milestone 2: five-stage pipeline
+
+| Item | State | Notes |
+|---|---|---|
+| Pipelined core with forwarding, load-use stall, WB to ID bypass | done | `rtl/core/cf_core_pipe.sv` |
+| Branch/jump resolution in EX with 2-cycle flush | done | predict not-taken |
+| Precise traps and halt through the pipeline | done | detected in EX, take effect in WB |
+| Shared SoC (`cf_soc`, `PIPELINED` parameter) and shared testbench | done | every core-level test runs on both cores |
+| Hazard directed test (`hazards.S`) | done | |
+| Shadow-store checks in trap tests | done | |
+| Pipeline SVA properties (17) | done, partly | pass in every run; individual firing not shown |
+| Pipeline mutants (14) | done | all caught |
+| CPI measurement and report (`make cpi`) | done | 1.162 overall |
+| Pipeline synthesis (generic, iCE40) | done | no place and route |
+| Pipeline-specific functional coverage bins (forwarding paths, stalls, flushes) | todo | counted, not yet bins |
+| Random programs with backward branches (loops) | todo | |
+| Waveform of a stall and a flush, explained | todo | HUMAN_TESTING 4b |
+
 ## Failed
 
 | Item | What happened |
 |---|---|
 | Synthesis with Ubuntu's Yosys 0.33 | Its SystemVerilog parser rejects `module m import pkg::*;`. Worked around with `yowasp-yosys` 0.71 and its `read_slang` frontend. |
 | Installing sv2v from its GitHub release | Blocked in the build environment; not needed after the yowasp-yosys workaround. |
+| Full milestone 2 mutation run in one go | Killed after 20 of 27 mutants when the environment restarted, leaving one RTL file mutated. Restored by hand; the other 7 were rerun separately. The script now restores automatically. |
 
 ## Remaining milestones
 
 | Milestone | State |
 |---|---|
-| 2. Five-stage pipeline with forwarding, stalls, hazard detection | todo |
+| 2. Five-stage pipeline with forwarding, stalls, hazard detection | done in simulation (see above for open items) |
 | 3. Reference model (started early for milestone 1; needs CSR/trap support if milestone 2 adds it) | partly done |
 | 4. Architectural regressions (riscv-arch-test), formal checks of assertions, backward random branches, reset mid-program | todo |
 | 5. Synthesis with place and route, FPGA build scripts, configurable board support | todo |

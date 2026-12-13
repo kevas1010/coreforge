@@ -1,5 +1,9 @@
 // -----------------------------------------------------------------------------
-// CoreForge: simulation SoC for the single-cycle core
+// CoreForge: simulation SoC
+//
+// Wraps either core with the memory model and console register.
+//   PIPELINED = 0 : cf_core_sc   (milestone 1, single-cycle)
+//   PIPELINED = 1 : cf_core_pipe (milestone 2, five-stage pipeline)
 //
 // Memory map (also in docs/ARCHITECTURE.md):
 //   0x0000_0000 - 0x0000_FFFF  RAM, 64 KiB, code + data, reset PC = 0
@@ -7,7 +11,8 @@
 //   anything else              unmapped: reads 0, writes ignored, and a
 //                              simulation assertion fires
 // -----------------------------------------------------------------------------
-module cf_soc_sc #(
+module cf_soc #(
+  parameter int    PIPELINED = 0,
   parameter int    MEM_BYTES = 65536,
   parameter string INIT_HEX  = ""
 ) (
@@ -24,6 +29,7 @@ module cf_soc_sc #(
 
   // retirement trace, passed straight through from the core
   output logic        ret_valid,
+  output logic        ret_trap,
   output logic [31:0] ret_pc,
   output logic [31:0] ret_insn,
   output logic [4:0]  ret_rd,
@@ -32,7 +38,12 @@ module cf_soc_sc #(
   output logic [31:0] ret_mem_addr,
   output logic [3:0]  ret_mem_rmask,
   output logic [3:0]  ret_mem_wmask,
-  output logic [31:0] ret_mem_wdata
+  output logic [31:0] ret_mem_wdata,
+
+  // debug / performance
+  output logic [31:0] dbg_pc,
+  output logic        stall_load_use,
+  output logic        flush_redirect
 );
 
   localparam logic [31:0] CONSOLE_ADDR = 32'h1000_0000;
@@ -42,14 +53,29 @@ module cf_soc_sc #(
   logic        dmem_re, dmem_we;
   logic [3:0]  dmem_be;
 
-  cf_core_sc u_core (
-    .clk, .rst,
-    .imem_addr, .imem_rdata,
-    .dmem_addr, .dmem_re, .dmem_we, .dmem_be, .dmem_wdata, .dmem_rdata,
-    .halted, .trapped, .trap_cause,
-    .ret_valid, .ret_pc, .ret_insn, .ret_rd, .ret_rd_wdata, .ret_next_pc,
-    .ret_mem_addr, .ret_mem_rmask, .ret_mem_wmask, .ret_mem_wdata
-  );
+  assign dbg_pc = imem_addr;
+
+  if (PIPELINED != 0) begin : g_core
+    cf_core_pipe u_core (
+      .clk, .rst,
+      .imem_addr, .imem_rdata,
+      .dmem_addr, .dmem_re, .dmem_we, .dmem_be, .dmem_wdata, .dmem_rdata,
+      .halted, .trapped, .trap_cause,
+      .ret_valid, .ret_trap, .ret_pc, .ret_insn, .ret_rd, .ret_rd_wdata, .ret_next_pc,
+      .ret_mem_addr, .ret_mem_rmask, .ret_mem_wmask, .ret_mem_wdata,
+      .stall_load_use, .flush_redirect
+    );
+  end else begin : g_core
+    cf_core_sc u_core (
+      .clk, .rst,
+      .imem_addr, .imem_rdata,
+      .dmem_addr, .dmem_re, .dmem_we, .dmem_be, .dmem_wdata, .dmem_rdata,
+      .halted, .trapped, .trap_cause,
+      .ret_valid, .ret_trap, .ret_pc, .ret_insn, .ret_rd, .ret_rd_wdata, .ret_next_pc,
+      .ret_mem_addr, .ret_mem_rmask, .ret_mem_wmask, .ret_mem_wdata,
+      .stall_load_use, .flush_redirect
+    );
+  end
 
   // --- address decode --------------------------------------------------------
   logic sel_ram, sel_console;
@@ -73,8 +99,9 @@ module cf_soc_sc #(
   assign console_data  = dmem_wdata[7:0];
 
 `ifndef SYNTHESIS
-  // Bus sanity checks. These are simulation-only immediate assertions; the
-  // core's concurrent SVA properties live in verification/sva/.
+  // Bus sanity checks (simulation only). The pipelined core may fetch a few
+  // words past the end of a program before a halt reaches EX, so the fetch
+  // check allows anything inside RAM.
   always_ff @(posedge clk) begin
     if (!rst) begin
       if ((dmem_re || dmem_we) && !sel_ram && !sel_console)

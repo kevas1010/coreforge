@@ -2,7 +2,7 @@
 
 A RISC-V processor and hardware verification platform, written in SystemVerilog from the RISC-V specification and verified with Verilator, cocotb, SystemVerilog assertions, and an independent Python reference model.
 
-Current state: milestone 1, a single-cycle RV32I core, implemented and verified in simulation. The pipeline, FPGA flow, and accelerator are planned and not started. See [docs/PROJECT_STATUS.md](docs/PROJECT_STATUS.md) for exactly what is done and what is not, and [docs/RESULTS.md](docs/RESULTS.md) for measured numbers.
+Current state: two RV32I cores, verified in simulation against the same reference model and test suite. Milestone 1 is a single-cycle core. Milestone 2 is a five-stage pipeline with forwarding, load-use stalls, branch flushing and precise traps (measured CPI 1.162 across the regression). The FPGA flow, UART and accelerator are planned and not started. See [docs/PROJECT_STATUS.md](docs/PROJECT_STATUS.md) for exactly what is done and what is not, and [docs/RESULTS.md](docs/RESULTS.md) for measured numbers.
 
 ## Quick start
 
@@ -13,9 +13,10 @@ sudo apt install -y verilator gcc-riscv64-unknown-elf binutils-riscv64-unknown-e
 pip3 install --break-system-packages -r requirements.txt
 
 make lint        # Verilator -Wall
-make test        # full regression
+make test        # full regression on both cores
+make cpi         # cycles, CPI, stalls, redirects per program
 make coverage    # regression plus functional and code coverage reports in build/coverage/
-make waves T=mem # VCD for one directed test, open with gtkwave
+make waves T=hazards CORE=pipe   # VCD for one directed test, open with gtkwave
 make synth       # Yosys logic synthesis of the core
 make mutation    # inject known bugs, confirm the tests catch each one
 ```
@@ -24,8 +25,8 @@ make mutation    # inject known bugs, confirm the tests catch each one
 
 | Directory | Contents |
 |---|---|
-| `rtl/core/` | The core: decoder, immediate generator, register file, ALU, branch unit, load/store unit, top level |
-| `rtl/soc/` | Simulation SoC: dual-port memory model and console register |
+| `rtl/core/` | Both cores and their shared parts: decoder, immediate generator, register file, ALU, branch unit, load/store unit |
+| `rtl/soc/` | Simulation SoC (either core): dual-port memory model and console register |
 | `verification/cocotb/` | Testbenches and the pytest regression |
 | `verification/lib/` | Instruction encoder, random program generator, functional coverage model |
 | `verification/sva/` | SystemVerilog assertions, bound into the core |
@@ -48,7 +49,7 @@ make mutation    # inject known bugs, confirm the tests catch each one
 ## Roadmap
 
 1. Single-cycle RV32I core (done in simulation)
-2. Five-stage pipeline with forwarding, stalls, and hazard detection
+2. Five-stage pipeline with forwarding, stalls, and hazard detection (done in simulation)
 3. Reference model extensions for traps and CSRs
 4. Architectural compliance tests, more assertions, formal checks
 5. Place and route, FPGA build infrastructure

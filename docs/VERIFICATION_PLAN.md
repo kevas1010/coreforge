@@ -1,6 +1,6 @@
 # CoreForge verification plan
 
-Scope: the single-cycle RV32I core (milestone 1). The plan will grow with the pipeline milestone; most of the infrastructure here (reference model, lock-step checker, random generator, coverage model) is meant to be reused unchanged for the pipelined core.
+Scope: the single-cycle core (milestone 1) and the five-stage pipelined core (milestone 2). Both run the identical test list through the same lock-step testbench; the pipeline adds its own directed test, assertions and mutants, listed in the milestone 2 sections below.
 
 Measured results for this plan are in [RESULTS.md](RESULTS.md). Nothing in this file is a result.
 
@@ -35,7 +35,7 @@ Checking only final results (a checksum at the end of a program) finds bugs late
 
 Insertion sort of 16 signed integers, a checksum, a byte/halfword packing check, and console output. Checks compiler-generated code (stack frames, calls, `-O2` scheduling), the C runtime start-up (`firmware/common/crt0.S`), .bss clearing, and the console register. The testbench also checks the console text.
 
-### Trap tests (generated in `verification/cocotb/test_core_sc.py`)
+### Trap tests (generated in `verification/cocotb/test_core.py`)
 
 Each is a NOP, the faulting instruction, then ECALL. The test passes only if the core halts with `trapped = 1` and the expected `trap_cause`, and the faulting instruction does not retire.
 
@@ -127,6 +127,63 @@ Every mutant in `scripts/mutation_smoke.py` must be caught. A surviving mutant i
 | Store to 0x1000_0000 | Low byte appears on the console output |
 | Access to an unmapped address | Simulation `$error` |
 
+## Milestone 2 additions
+
+### Running the same tests on two cores
+
+The SoC takes a `PIPELINED` parameter and pytest builds it twice. Every core-level test is parametrized as `[sc-...]` and `[pipe-...]`. The testbench only compares on cycles where `ret_valid` or `ret_trap` is high, so pipeline bubbles are skipped and the comparison is otherwise identical.
+
+### hazards.S
+
+| Block | Hazard path targeted |
+|---|---|
+| distance 1, 2, 3 dependencies | EX/MEM forwarding, MEM/WB forwarding, WB to ID bypass |
+| three writes to t0 then a read | forwarding priority (youngest wins) |
+| write to x0 then read x0 | x0 never forwarded |
+| load then use as rs1, as rs2, as store data, as the next load's address | load-use stall on each operand |
+| load, unrelated instruction, use | no stall needed, MEM/WB forwarding |
+| branch on a just-computed value, branch on a just-loaded value | forwarding into the branch comparator, stall before a branch |
+| taken jump followed by two instructions | flush (both shadow instructions write the console if they leak) |
+| JAL link used immediately; JALR target just computed; JALR target just loaded | forwarding of PC+4 and into the JALR adder |
+| back-to-back taken branches | consecutive redirects |
+| store then load to the same address | memory ordering |
+| five-deep dependency chain; loop with load-use and backward branch | sustained forwarding, stall inside a loop |
+| a console store after the final ECALL | nothing past ECALL executes |
+
+### Shadow stores in trap tests
+
+Every trap test puts `sb x29, 0(x28)` (x28 = console, x29 = 'X') right after the faulting instruction, and two tests aim the misaligned store itself at the console. If anything after a trap, or the trapping store itself, reached memory, the console output would differ from the reference model's (empty) output.
+
+### Pipeline assertions (`verification/sva/cf_core_pipe_sva.sv`)
+
+The single-cycle invariants (PC aligned, halt sticky, trap implies halt, PC frozen and no writes when halted, load/store exclusive, store has lanes) plus:
+
+| Property | Rule |
+|---|---|
+| `a_ret_one_kind` | A cycle never reports both a retirement and a trap |
+| `a_stall_holds_pc` | A load-use stall holds the PC |
+| `a_stall_bubble` | A load-use stall puts a bubble in EX |
+| `a_stall_one_cycle` | A load-use stall lasts exactly one cycle |
+| `a_flush_clears` | After a flush, IF/ID and ID/EX are both empty |
+| `a_no_load_fwd_rs1/rs2` | A load result is never forwarded from EX/MEM to an operand that is used |
+| `a_stop_fetch` | A halting or trapping instruction in EX stops fetch |
+| `a_no_fetch_after_stop` | Nothing is fetched once fetch has stopped |
+| `a_no_new_work_after_stop` | Nothing new enters EX after the stop |
+
+### Pipeline mutants
+
+14 mutants in `scripts/mutation_smoke.py` remove or break each forwarding path, the bypass, the stall, the flush, the fetch stop, both trapping-store gates together, and the branch target PC.
+
+### Performance counters
+
+The testbench counts cycles, retired instructions, load-use stalls (`stall_load_use`) and redirects (`flush_redirect`) for every run and writes them to `build/sim/<core>/<test>/stats.json`. `make cpi` tabulates them.
+
+### Still missing for the pipeline
+
+- Functional coverage bins for pipeline events: each forwarding path used for rs1 and rs2, stall before each instruction class, flush by each branch type, a trap with older instructions still in MEM and WB.
+- Random programs with backward branches, so loops stress the flush logic.
+- A load-use stall and a redirect in the same cycle window as a trap (only partly hit by random misaligned programs).
+
 ## Failure modes to watch for
 
 These are the bugs that single-cycle RV32I cores most often ship with. Each has at least one test or assertion aimed at it.
@@ -145,10 +202,21 @@ These are the bugs that single-cycle RV32I cores most often ship with. Each has 
 - A trapping instruction still writing its destination register or memory.
 - The core continuing to fetch after ECALL.
 
+Pipeline-specific:
+
+- Forwarding the wrong producer when two older instructions write the same register.
+- Forwarding from x0.
+- Missing the WB to ID case (value written and read in the same cycle).
+- Stalling on rs1 but not rs2, or on registers an instruction does not read (a performance bug, not a functional one).
+- Forwarding a load result from EX/MEM before the data exists.
+- Flushing IF/ID but not ID/EX on a redirect, so one wrong-path instruction runs.
+- Branch target computed with the PC of the wrong stage.
+- A store younger than a trapping instruction reaching memory, or the trapping store itself.
+
 ## How to add a test
 
-- Directed: add `verification/programs/asm/<name>.S` using the `CHECK(reg, value)` macro, then add `<name>` to `DIRECTED` in `test_core_sc.py`.
-- Trap: add an entry to `TRAPS` in `test_core_sc.py`.
+- Directed: add `verification/programs/asm/<name>.S` using the `CHECK(reg, value)` macro, then add `<name>` to `DIRECTED` in `test_core.py`.
+- Trap: add an entry to `TRAPS` in `test_core.py`.
 - Coverage bin: add it to `all_bins()` and `sample()` in `coverage_model.py`.
 - Mutant: add a tuple to `MUTANTS` in `scripts/mutation_smoke.py`.
 
