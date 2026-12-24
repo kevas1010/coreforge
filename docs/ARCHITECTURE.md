@@ -126,7 +126,7 @@ Chosen because it is the simplest correct implementation of the ISA: one instruc
 
 ### Combinational-read memory with two ports
 
-A single-cycle core needs the instruction and the load data in the same cycle, so the memory must return data in the same cycle the address is presented. `cf_mem` does that with one array and two read ports. This is fine for simulation. FPGA block RAM only does synchronous reads, so this model will not map to BRAM. For the FPGA milestone the options are (a) distributed/LUT RAM, which is small, (b) clocking memory on the opposite clock edge, which halves the timing budget, or (c) moving to the pipelined core where synchronous memory fits naturally. Option (c) is the plan; not yet confirmed.
+A single-cycle core needs the instruction and the load data in the same cycle, so the memory must return data in the same cycle the address is presented. `cf_mem` does that with one array and two read ports. This is fine for simulation. FPGA block RAM only does synchronous reads, so this model will not map to BRAM. For the FPGA milestone the options are (a) distributed/LUT RAM, which is small, (b) clocking memory on the opposite clock edge, which halves the timing budget, or (c) moving to the pipelined core where synchronous memory fits naturally. Option (c) is the plan, not yet confirmed.
 
 ### Unified address space (von Neumann memory map), separate ports (Harvard interface)
 

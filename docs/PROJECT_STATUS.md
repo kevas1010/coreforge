@@ -1,6 +1,6 @@
 # Project status
 
-Last updated: 2026-12-13. States used below:
+Last updated: 2026-12-24. States used below:
 
 - done: implemented and checked by a command that was run, with the result in RESULTS.md
 - unverified: written but never run, or run only partly
@@ -30,7 +30,7 @@ Last updated: 2026-12-13. States used below:
 | GTKWave save file | todo | HUMAN_TESTING section 4 |
 | Yosys logic synthesis (generic, iCE40) | done | no place and route |
 | Dockerfile | unverified | no Docker daemon where it was written |
-| GitHub Actions workflow | unverified | has not run yet |
+| GitHub Actions workflow | done | first run passed 2026-12-24 (lint, regression, coverage, synthesis) |
 | Run everything under WSL2 | todo | HUMAN_TESTING sections 1 and 2 |
 
 ## Milestone 2: five-stage pipeline
@@ -44,7 +44,7 @@ Last updated: 2026-12-13. States used below:
 | Hazard directed test (`hazards.S`) | done | |
 | Shadow-store checks in trap tests | done | |
 | Pipeline SVA properties (17) | done, partly | pass in every run; individual firing not shown |
-| Pipeline mutants (14) | done | all caught |
+| Pipeline mutants (14) | done | all caught, also with assertions disabled |
 | CPI measurement and report (`make cpi`) | done | 1.162 overall |
 | Pipeline synthesis (generic, iCE40) | done | no place and route |
 | Pipeline-specific functional coverage bins (forwarding paths, stalls, flushes) | todo | counted, not yet bins |
@@ -63,6 +63,7 @@ Last updated: 2026-12-13. States used below:
 
 | Milestone | State |
 |---|---|
+| Next: cache and DRAM timing model | todo |
 | 2. Five-stage pipeline with forwarding, stalls, hazard detection | done in simulation (see above for open items) |
 | 3. Reference model (started early for milestone 1; needs CSR/trap support if milestone 2 adds it) | partly done |
 | 4. Architectural regressions (riscv-arch-test), formal checks of assertions, backward random branches, reset mid-program | todo |

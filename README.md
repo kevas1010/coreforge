@@ -2,7 +2,9 @@
 
 A RISC-V processor and hardware verification platform, written in SystemVerilog from the RISC-V specification and verified with Verilator, cocotb, SystemVerilog assertions, and an independent Python reference model.
 
-Current state: two RV32I cores, verified in simulation against the same reference model and test suite. Milestone 1 is a single-cycle core. Milestone 2 is a five-stage pipeline with forwarding, load-use stalls, branch flushing and precise traps (measured CPI 1.162 across the regression). The FPGA flow, UART and accelerator are planned and not started. See [docs/PROJECT_STATUS.md](docs/PROJECT_STATUS.md) for exactly what is done and what is not, and [docs/RESULTS.md](docs/RESULTS.md) for measured numbers.
+Current state: two RV32I cores, verified in simulation against the same reference model and test suite. Milestone 1 is a single-cycle core. Milestone 2 is a five-stage pipeline with forwarding, load-use stalls, branch flushing and precise traps (measured CPI 1.162 across the regression). The testbench compares every retired instruction against a Python instruction set simulator, and it catches all 27 bugs that `make mutation` injects into the RTL, with or without the SystemVerilog assertions enabled.
+
+Everything so far is simulation only, and there is no cache. The next step is a cache with a DRAM timing model. That, the FPGA flow, UART and accelerator are planned and not started. See [docs/PROJECT_STATUS.md](docs/PROJECT_STATUS.md) for exactly what is done and what is not, and [docs/RESULTS.md](docs/RESULTS.md) for measured numbers.
 
 ## Quick start
 
@@ -19,6 +21,7 @@ make coverage    # regression plus functional and code coverage reports in build
 make waves T=hazards CORE=pipe   # VCD for one directed test, open with gtkwave
 make synth       # Yosys logic synthesis of the core
 make mutation    # inject known bugs, confirm the tests catch each one
+CF_NO_ASSERT=1 make mutation   # same, with the SystemVerilog assertions off
 ```
 
 ## Layout
@@ -47,6 +50,10 @@ make mutation    # inject known bugs, confirm the tests catch each one
 - [RESULTS.md](docs/RESULTS.md): measured results only
 
 ## Roadmap
+
+Next: a cache and a DRAM timing model for the pipelined core (not started).
+
+Milestones:
 
 1. Single-cycle RV32I core (done in simulation)
 2. Five-stage pipeline with forwarding, stalls, and hazard detection (done in simulation)
