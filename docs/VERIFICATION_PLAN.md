@@ -84,7 +84,7 @@ Each seed always produces the same program, so a failure is replayed by rerunnin
 
 The SoC adds two immediate assertions: no access to unmapped addresses, and no fetch outside RAM.
 
-After the core halts, the testbench runs 8 more cycles to check that it stays halted, keeps its PC, and retires nothing. This also gives the halt-related assertions clock edges to evaluate.
+When the core halts, the testbench checks that the PC is at most 8 bytes past the last instruction, so fetch really stopped. It then runs 8 more cycles to check that it stays halted, keeps its PC, and retires nothing. This also gives the halt-related assertions clock edges to evaluate.
 
 ## Coverage requirements
 

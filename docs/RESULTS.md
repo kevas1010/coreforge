@@ -79,6 +79,18 @@ Removing only one of the two store gates is an equivalent mutant; the other gate
 
 The full mutation run was interrupted after 20 mutants when the build environment restarted. The remaining 7 were rerun one at a time with `--only`. The interrupted run left one RTL file mutated; it was found and restored before any other result was taken, and the script now keeps a backup and restores it automatically.
 
+#### With assertions disabled (2026-12-24)
+
+`CF_NO_ASSERT=1` builds the simulation without the SystemVerilog assertions, so only the cocotb testbench can catch a bug. The first run this way caught 26 of 27. "Fetch keeps going after a halt or trap" survived because only the assertion `a_no_fetch_after_stop` was looking for it. The wrong-path instructions never execute, so the retirement trace is unchanged.
+
+The testbench now also checks the PC at halt: it may be at most 8 bytes past the last instruction, which is how far the pipeline has already fetched. With that check the testbench alone catches 27 of 27:
+
+| Caught by | Mutants |
+|---|---:|
+| Per-instruction comparison with the reference model | 24 |
+| Console output compared with the reference model at the end of the run (trapping store) | 1 |
+| Post-halt checks: PC moves while halted (halt not sticky), PC too far past the last instruction (fetch keeps going) | 2 |
+
 ### Synthesis (`make synth`, cores only, no memories, no place and route)
 
 | | Single-cycle | Pipeline |
@@ -230,5 +242,4 @@ The 992 reset flip-flops are the 31 x 32-bit register file. Because the register
 - Anything on physical hardware
 - Fmax of either core, so no wall-clock comparison between them
 - Docker image build (the container had no Docker daemon; the Dockerfile is untested)
-- GitHub Actions run (the workflow file has not run yet)
 - Any result on a local machine (WSL2)

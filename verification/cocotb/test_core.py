@@ -8,6 +8,7 @@ Every core-level test runs twice, once per core:
     pytest verification/cocotb -k "pipe"            # pipelined core only
     pytest verification/cocotb -k "directed"        # just the directed tests
     CF_RANDOM_SEEDS=500 pytest verification/cocotb -k random
+    CF_NO_ASSERT=1 pytest verification/cocotb       # testbench checks only, SVA off
     CF_WAVES=1 pytest verification/cocotb -k "directed and mem and pipe"   # dump waves
 
 Each program runs in its own simulator process (fresh memory, fresh state).
@@ -35,6 +36,7 @@ BUILD = ROOT / "build"
 PROGRAMS = BUILD / "programs"
 SIM = BUILD / "sim"
 WAVES = os.environ.get("CF_WAVES", "0") == "1"
+NO_ASSERT = os.environ.get("CF_NO_ASSERT", "0") == "1"
 COVERAGE = os.environ.get("CF_CODE_COVERAGE", "0") == "1"
 RANDOM_SEEDS = int(os.environ.get("CF_RANDOM_SEEDS", "100"))
 RANDOM_LEN = int(os.environ.get("CF_RANDOM_LEN", "400"))
@@ -51,7 +53,7 @@ CORES = {"sc": 0, "pipe": 1}
 
 def _build(toplevel: str, sources, build_dir: Path, parameters=None):
     runner = get_runner("verilator")
-    args = ["--assert", "-Wno-fatal", "--x-assign", "unique", "--x-initial", "unique"]
+    args = ["--no-assert" if NO_ASSERT else "--assert", "-Wno-fatal", "--x-assign", "unique", "--x-initial", "unique"]
     if WAVES:
         args += ["--trace-structs"]
     if COVERAGE:
@@ -75,7 +77,7 @@ _RUNNERS: dict = {}
 def soc_runner(request):
     core = request.param
     if core not in _RUNNERS:
-        build_dir = BUILD / "verilator_soc" / f"{core}_{'waves' if WAVES else 'nowaves'}"
+        build_dir = BUILD / "verilator_soc" / f"{core}_{'waves' if WAVES else 'nowaves'}{'_noassert' if NO_ASSERT else ''}"
         _RUNNERS[core] = (core, _build("cf_soc", RTL + SVA, build_dir, {"PIPELINED": CORES[core]}))
     return _RUNNERS[core]
 

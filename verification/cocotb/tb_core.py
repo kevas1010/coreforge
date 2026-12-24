@@ -67,6 +67,7 @@ async def lockstep(dut):
 
     retired = 0
     trap_seen = None
+    last_pc = 0  # PC of the newest instruction that retired or trapped
     stalls = 0
     flushes = 0
     for cycle in range(max_cycles):
@@ -97,6 +98,7 @@ async def lockstep(dut):
                         f"cycle {cycle} pc=0x{ref.pc:08x} insn=0x{ref.insn:08x} "
                         f"({ref.mnemonic}): {port} RTL=0x{got:x} REF=0x{want:x}")
             cov.sample(ref, regs_before)
+            last_pc = ref.pc
             retired += 1
         elif int(dut.ret_trap.value):
             # The RTL says the oldest instruction traps. The reference model
@@ -110,6 +112,7 @@ async def lockstep(dut):
                 assert t.pc == int(dut.ret_pc.value), \
                     f"trap pc mismatch: RTL=0x{int(dut.ret_pc.value):08x} REF=0x{t.pc:08x}"
                 trap_seen = t.cause
+                last_pc = t.pc
                 cov.sample_trap(t.cause)
         # else: a pipeline bubble, nothing retires this cycle
         await FallingEdge(dut.clk)
@@ -121,6 +124,13 @@ async def lockstep(dut):
     # its PC, and retire nothing. This also gives the SVA properties clock
     # edges to check the halted state.
     halt_pc = int(dut.dbg_pc.value)
+
+    # Fetch must stop with the instruction that halted the core. The pipeline
+    # has already fetched past it by the time it reaches EX, so the PC may be
+    # up to 8 bytes ahead, but no further.
+    assert 0 <= halt_pc - last_pc <= 8, \
+        f"core kept fetching after the halt: PC=0x{halt_pc:08x}, last instruction at 0x{last_pc:08x}"
+
     for _ in range(8):
         await FallingEdge(dut.clk)
         await ReadOnly()
