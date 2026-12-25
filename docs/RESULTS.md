@@ -4,7 +4,7 @@ Every number here came from a command that was actually run, with the tool versi
 
 ## Local rerun under WSL2 (2026-12-25)
 
-Everything on `main` rerun on my own PC and compared with the cloud numbers in the sections below. Every test count, cycle count and CPI came out the same. The only differences are small synthesis changes that follow the Yosys version.
+The checks in the table below, rerun on my own PC and compared with the cloud numbers in this file. The milestone 1 commit was not rerun. Every test count, cycle count and CPI came out the same. The only differences are small synthesis changes that follow the Yosys version.
 
 | | |
 |---|---|
