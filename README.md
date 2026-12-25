@@ -90,7 +90,7 @@ The Python ISS stays the reference in lock-step the whole time, so the memory sy
 
 ## Tools
 
-I used AI coding tools while building this project. Every push runs lint, the full lock-step regression and synthesis in CI.
+I used AI coding tools for documentation + enacting on the decisions I made while building this project. Every push runs lint, the full lock-step regression and synthesis in CI.
 
 ## References
 
