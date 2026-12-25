@@ -72,6 +72,20 @@ if bench:
                      f"{pp['cycles']} | {pp['cycles']/n:.3f} | "
                      f"{pp['load_use_stalls']/n:.3f} | {2*pp['redirect_flushes']/n:.3f} | {check} |")
 
+# Benchmarks on the pipeline with random memory delays (test_latency_bench).
+# Same instructions, more cycles: the difference is time spent waiting.
+slow = {}
+for f in sorted((ROOT / "build" / "sim" / "pipe_jitter").glob("bench_*/stats.json")):
+    slow[f.parent.name[len("bench_"):]] = json.loads(f.read_text())
+if bench and slow:
+    lines += ["", "Benchmarks on the pipeline with random memory delays (one seed):", "",
+              "| benchmark | zero-latency cycles | random-latency cycles | slowdown |",
+              "|---|---:|---:|---:|"]
+    for name, _, pp in bench:
+        if name in slow:
+            s = slow[name]
+            lines.append(f"| {name} | {pp['cycles']} | {s['cycles']} | {s['cycles']/pp['cycles']:.2f}x |")
+
 text = "\n".join(lines) + "\n"
 (ROOT / "build" / "cpi_report.md").write_text(text)
 print(text)

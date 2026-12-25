@@ -10,7 +10,7 @@ caught by that core's runs. The regression runs both cores every time, with
 5 random seeds per core to keep it quick. The slow-memory tests run on the
 pipeline with 2 seeds per program.
 
-Usage: python3 scripts/mutation_smoke.py [-k <pytest filter>] [--only <name>]
+Usage: python3 scripts/mutation_smoke.py [-k <pytest filter>] [--only <name>[,<name>...]]
 """
 import argparse
 import os
@@ -112,7 +112,7 @@ MUTANTS = [
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("-k", default="directed or c_sort or trap or random or latency_program or latency_fixed3")
-    ap.add_argument("--only", help="run a single mutant by name")
+    ap.add_argument("--only", help="run only these mutants (comma-separated names)")
     args = ap.parse_args()
 
     # A run that was killed mid-mutant leaves <file>.mutation_backup behind.
@@ -121,9 +121,10 @@ def main() -> int:
         bak.rename(bak.with_suffix(""))
         print(f"[restore] {bak.with_suffix('')} restored from an interrupted run")
 
+    only = set(args.only.split(",")) if args.only else None
     survived = []
     for name, rel, old, new in MUTANTS:
-        if args.only and name != args.only:
+        if only and name not in only:
             continue
         path = ROOT / rel
         original = path.read_text()
