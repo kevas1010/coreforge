@@ -213,6 +213,15 @@ Pipeline-specific:
 - Branch target computed with the PC of the wrong stage.
 - A store younger than a trapping instruction reaching memory, or the trapping store itself.
 
+## Debugging a failing test
+
+1. Read the whole failure message. It names the cycle, the PC, the instruction, the trace signal that differs, and the RTL and reference values.
+2. Find the PC in the `.dis` file for a directed test. For a random test, regenerate the program for that seed and disassemble it; `build/random_programs/seedN.hex` is the program image.
+3. Run the same program on the reference model: `python3 scripts/run_iss.py <hex>`.
+4. Dump waves for just that test: `CF_WAVES=1 python3 -m pytest -q -k "<test name> and <sc or pipe>"` inside `verification/cocotb`. A test that fails on `pipe` but passes on `sc` almost always points at the hazard logic.
+5. In the waveform, start from the wrong value and trace back one signal at a time to the first one that is wrong. The bug is in the logic that drives it.
+6. Before blaming the RTL, check whether the reference model or the test could be wrong against the spec.
+
 ## How to add a test
 
 - Directed: add `verification/programs/asm/<name>.S` using the `CHECK(reg, value)` macro, then add `<name>` to `DIRECTED` in `test_core.py`.

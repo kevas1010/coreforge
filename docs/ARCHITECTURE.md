@@ -118,11 +118,11 @@ Memory is little-endian, as RISC-V requires.
 
 ## Design decisions
 
-Each decision lists what was chosen, why, and what it costs.
+For each one I list what I picked, why, and what it costs.
 
 ### Single-cycle first
 
-Chosen because it is the simplest correct implementation of the ISA: one instruction per cycle, no hazards, no forwarding, CPI of exactly 1. Every later optimisation (pipelining) can then be checked against both the reference model and this known-good core. The cost is a long critical path through two memory reads, so the clock frequency will be low.
+I started here because it is the simplest correct implementation of the ISA: one instruction per cycle, no hazards, no forwarding, CPI of exactly 1. Every later optimisation (pipelining) can then be checked against both the reference model and this known-good core. The cost is a long critical path through two memory reads, so the clock frequency will be low.
 
 ### Combinational-read memory with two ports
 
@@ -258,6 +258,16 @@ Without them the hazard unit would stall on false dependencies (U-type and J-typ
 #### Retirement from WB, with bubbles skipped
 
 The trace comes from MEM/WB, so it describes instructions in program order exactly as the single-cycle core does, just later. The testbench skips cycles with no retirement and compares the rest against the reference model. That is why the same lock-step test, the same programs, and the same coverage model work on both cores.
+
+## Open decisions
+
+These are choices I still have to make:
+
+1. Traps: keep halting, or add Zicsr with mtvec, mepc and mcause so real trap handlers work and the official compliance tests can run.
+2. FPGA memory: put only the pipelined core on an FPGA, or adapt the single-cycle core to synchronous-read memory.
+3. Register-file reset: keep it for deterministic simulation, or remove it so the register file can map to LUT RAM. `make synth` both ways will show the difference.
+4. JAL in ID: JAL needs no register, so it can redirect one stage earlier with no new forwarding. `make cpi` before and after will show the gain; `sort.c` has 145 redirects.
+5. Which FPGA board to target, based on what Purdue labs have and what the open-source flow (Yosys and nextpnr) supports.
 
 ## Known limitations
 

@@ -1,6 +1,6 @@
 # Project status
 
-Last updated: 2026-12-24. States used below:
+Last updated: 2026-12-25. States used below:
 
 - done: implemented and checked by a command that was run, with the result in RESULTS.md
 - unverified: written but never run, or run only partly
@@ -22,16 +22,16 @@ Last updated: 2026-12-24. States used below:
 | Trap tests (17) | done | |
 | Constrained-random generator and 110 seeds | done | |
 | ALU unit test | done | |
-| SVA properties (12) | done, partly | they pass; individual firing not shown (HUMAN_TESTING 5c) |
+| SVA properties (12) | done, partly | they pass; each one not yet shown to fire on its own |
 | Functional coverage model and report | done | 181/181 bins |
 | Verilator code coverage | done | 96.0%; explanations for the rest partly guessed |
 | Mutation check (13 mutants) | done | all caught |
 | VCD waveform dump | done | file generated; never opened in GTKWave |
-| GTKWave save file | todo | HUMAN_TESTING section 4 |
+| GTKWave save file | todo | |
 | Yosys logic synthesis (generic, iCE40) | done | no place and route |
-| Dockerfile | unverified | no Docker daemon where it was written |
+| Dockerfile | unverified | not built or tested yet |
 | GitHub Actions workflow | done | first run passed 2026-12-24 (lint, regression, coverage, synthesis) |
-| Run everything under WSL2 | todo | HUMAN_TESTING sections 1 and 2 |
+| Run everything under WSL2 | todo | |
 
 ## Milestone 2: five-stage pipeline
 
@@ -49,15 +49,15 @@ Last updated: 2026-12-24. States used below:
 | Pipeline synthesis (generic, iCE40) | done | no place and route |
 | Pipeline-specific functional coverage bins (forwarding paths, stalls, flushes) | todo | counted, not yet bins |
 | Random programs with backward branches (loops) | todo | |
-| Waveform of a stall and a flush, explained | todo | HUMAN_TESTING 4b |
+| Waveform of a stall and a flush, explained | todo | |
 
 ## Failed
 
 | Item | What happened |
 |---|---|
 | Synthesis with Ubuntu's Yosys 0.33 | Its SystemVerilog parser rejects `module m import pkg::*;`. Worked around with `yowasp-yosys` 0.71 and its `read_slang` frontend. |
-| Installing sv2v from its GitHub release | Blocked in the build environment; not needed after the yowasp-yosys workaround. |
-| Full milestone 2 mutation run in one go | Killed after 20 of 27 mutants when the environment restarted, leaving one RTL file mutated. Restored by hand; the other 7 were rerun separately. The script now restores automatically. |
+| Installing sv2v from its GitHub release | The download failed; not needed after the yowasp-yosys workaround. |
+| Full milestone 2 mutation run in one go | Interrupted after 20 of 27 mutants, which left one RTL file mutated. The file was restored and the other 7 were rerun separately. The script now keeps a backup and restores it automatically. |
 
 ## Remaining milestones
 

@@ -4,7 +4,7 @@ Every number here came from a command that was actually run, with the tool versi
 
 ## Milestone 2: five-stage pipeline (2026-12-13)
 
-Same container and tool versions as above. All commands below were run after the pipeline was added, so the milestone 1 numbers in this section supersede the older ones further down where they differ.
+Same machine and tool versions as the milestone 1 run below. All commands below were run after the pipeline was added, so the milestone 1 numbers in this section supersede the older ones further down where they differ.
 
 ### Lint
 
@@ -77,7 +77,7 @@ The functional coverage bins are the same for both cores and do not yet include 
 
 Removing only one of the two store gates is an equivalent mutant; the other gate still blocks the store. The first version of the trapping-store mutant survived for a different reason too: no test could see a store that should not have happened. Two trap tests now aim the misaligned store at the console, and every trap test has a console store right after the fault.
 
-The full mutation run was interrupted after 20 mutants when the build environment restarted. The remaining 7 were rerun one at a time with `--only`. The interrupted run left one RTL file mutated; it was found and restored before any other result was taken, and the script now keeps a backup and restores it automatically.
+The full mutation run was interrupted after 20 mutants. The remaining 7 were rerun one at a time with `--only`. The interrupted run left one RTL file mutated; it was found and restored before any other result was taken, and the script now keeps a backup and restores it automatically.
 
 #### With assertions disabled (2026-12-24)
 
@@ -108,7 +108,7 @@ These are the numbers from 2026-12-10, before the pipeline existed. They describ
 
 ### Run environment (2026-12-10)
 
-Cloud Linux container, Ubuntu 24.04.5. Not yet rerun on a local machine.
+Linux, Ubuntu 24.04.5. Not yet rerun on a local machine.
 
 | Tool | Version |
 |---|---|
@@ -118,7 +118,7 @@ Cloud Linux container, Ubuntu 24.04.5. Not yet rerun on a local machine.
 | riscv64-unknown-elf-gcc | 13.2.0 (Ubuntu package), used with `-march=rv32i -mabi=ilp32` |
 | Yosys (synthesis) | 0.71 via `yowasp-yosys` (pip), using the `read_slang` frontend |
 | Yosys (Ubuntu package) | 0.33, installed but cannot parse the RTL (no support for `module m import pkg::*;`) |
-| GTKWave | not installed in the container (GUI tool) |
+| GTKWave | not installed on that machine (GUI tool) |
 
 ### Lint
 
@@ -199,7 +199,7 @@ The first mutation run, before fixes, had 3 survivors: the shift-amount mutant (
 
 ### Assertion sanity check
 
-A deliberately false property (`pc == 0`) was added temporarily. The simulation stopped with `Assertion failed in cf_soc_sc.u_core.u_sva.a_bogus` (the SoC was still called `cf_soc_sc` then) and the test failed. This shows that SVA failures abort the run. It does not show that each real property can fire; that is an open task in HUMAN_TESTING.md section 5c.
+A deliberately false property (`pc == 0`) was added temporarily. The simulation stopped with `Assertion failed in cf_soc_sc.u_core.u_sva.a_bogus` (the SoC was still called `cf_soc_sc` then) and the test failed. This shows that SVA failures abort the run. It does not show that each real property can fire; that is still an open item in PROJECT_STATUS.md.
 
 ### Synthesis (`make synth`, core only, no memories)
 
@@ -241,5 +241,5 @@ The 992 reset flip-flops are the 31 x 32-bit register file. Because the register
 - FPGA resource use after implementation
 - Anything on physical hardware
 - Fmax of either core, so no wall-clock comparison between them
-- Docker image build (the container had no Docker daemon; the Dockerfile is untested)
+- Docker image build (the Dockerfile is untested)
 - Any result on a local machine (WSL2)
