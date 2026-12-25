@@ -43,7 +43,7 @@ Last updated: 2026-12-25. States used below:
 | Shared SoC (`cf_soc`, `PIPELINED` parameter) and shared testbench | done | every core-level test runs on both cores |
 | Hazard directed test (`hazards.S`) | done | |
 | Shadow-store checks in trap tests | done | |
-| Pipeline SVA properties (17) | done, partly | pass in every run; individual firing not shown |
+| Pipeline SVA properties (25) | done, partly | pass in every run; individual firing not shown |
 | Pipeline mutants (14) | done | all caught, also with assertions disabled |
 | CPI measurement and report (`make cpi`) | done | 1.162 overall |
 | Memory benchmarks and zero-latency baseline (`benchmarks/`, `make bench`) | done | first step of the memory system; numbers in RESULTS.md, measured in CI |
@@ -51,6 +51,26 @@ Last updated: 2026-12-25. States used below:
 | Pipeline-specific functional coverage bins (forwarding paths, stalls, flushes) | todo | counted, not yet bins |
 | Random programs with backward branches (loops) | todo | |
 | Waveform of a stall and a flush, explained | todo | |
+
+## Memory system
+
+| Item | State | Notes |
+|---|---|---|
+| Ready/valid memory ports, IF and MEM waits | done | `rtl/core/cf_core_pipe.sv`; zero-latency cycle counts unchanged |
+| Random-latency runs (0 to 8 cycles, ready drops) | done | 100 seeds per program, 10 for matmul (`make latency`) |
+| Fetch and data stall counters | done | the cycle formula is asserted at the end of every normal run |
+| Fixed-latency DRAM model, CPI split at 10, 20 and 50 cycles | done | `make dram` |
+| Instruction cache, with unit test | done | `rtl/mem/cf_icache.sv` |
+| Data cache, write-through and write-back, with unit test | done | `rtl/mem/cf_dcache.sv` |
+| Shared memory port and arbiter | done | `rtl/mem/cf_mem_arbiter.sv` |
+| Row-buffer DRAM model | done | timings are placeholders |
+| Cache and DRAM sweep, chart, access-time check | done | `make sweep` |
+| Memory-system mutants (24) | done | all caught, also with assertions disabled |
+| Handshake assertions | done, partly | pass in every run; individual firing not shown for most |
+| Functional coverage bins for cache events | todo | |
+| Synthesis of the caches | todo | only the cores are synthesised |
+| Caches that map to block RAM | todo | part of the FPGA work |
+| Waveform of an IF wait, a MEM wait and a cache miss, explained | todo | |
 
 ## Failed
 
@@ -64,7 +84,7 @@ Last updated: 2026-12-25. States used below:
 
 | Milestone | State |
 |---|---|
-| Next: cache and DRAM timing model | todo |
+| Cache and DRAM timing model | done in simulation |
 | 2. Five-stage pipeline with forwarding, stalls, hazard detection | done in simulation (see above for open items) |
 | 3. Reference model (started early for milestone 1; needs CSR/trap support if milestone 2 adds it) | partly done |
 | 4. Architectural regressions (riscv-arch-test), formal checks of assertions, backward random branches, reset mid-program | todo |

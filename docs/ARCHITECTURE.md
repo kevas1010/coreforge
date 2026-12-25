@@ -1,6 +1,6 @@
 # CoreForge architecture
 
-This document covers milestone 1, the single-cycle RV32I core (`cf_core_sc`), and milestone 2, the five-stage pipelined core (`cf_core_pipe`). Both implement the same ISA, share the decoder, immediate generator, register file, ALU, branch unit and LSU, and plug into the same SoC (`cf_soc`, selected with the `PIPELINED` parameter). The single-cycle sections come first because the pipeline section builds on them. Everything below describes the RTL as it exists in `rtl/`.
+This document covers milestone 1, the single-cycle RV32I core (`cf_core_sc`), and milestone 2, the five-stage pipelined core (`cf_core_pipe`). Both implement the same ISA, share the decoder, immediate generator, register file, ALU, branch unit and LSU, and plug into the same SoC (`cf_soc`, selected with the `PIPELINED` parameter). The single-cycle sections come first because the pipeline section builds on them. The memory system (memory ports, caches, DRAM models) comes after the pipeline and only applies to `cf_core_pipe`. Everything below describes the RTL as it exists in `rtl/`.
 
 Primary reference: The RISC-V Instruction Set Manual, Volume I: Unprivileged ISA, chapter 2 (RV32I Base Integer Instruction Set) and the "RV32/64G Instruction Set Listings" table near the end of the manual. Trap cause numbers come from Volume II (Privileged Architecture), table "Machine cause register (mcause) values". Section numbers drift between manual releases, so look up the chapter titles if a number does not match your copy.
 
@@ -71,8 +71,11 @@ Not implemented yet: Zicsr (CSR instructions), Zifencei (FENCE.I), M-mode trap e
 | `rtl/core/cf_core_sc.sv` | Top of the core: wiring, next-PC, trap logic, retirement trace |
 | `rtl/soc/cf_mem.sv` | Simulation memory, one array with an instruction port and a data port |
 | `rtl/soc/cf_mem_resp.sv` | Ready/valid front end for one `cf_mem` port, with a `LATENCY` parameter |
+| `rtl/mem/cf_icache.sv` | Direct-mapped instruction cache |
+| `rtl/mem/cf_dcache.sv` | Direct-mapped data cache, write-through or write-back |
+| `rtl/mem/cf_mem_arbiter.sv` | Shares one memory port between both sides |
 | `rtl/core/cf_core_pipe.sv` | Five-stage pipelined core: stage registers, forwarding, hazard unit |
-| `rtl/soc/cf_soc.sv` | Either core plus memory plus console, address decode, bus sanity checks |
+| `rtl/soc/cf_soc.sv` | Either core plus caches, memory and console, address decode, bus sanity checks |
 
 ## How one instruction executes
 
@@ -289,9 +292,70 @@ The single-cycle core cannot wait, so `PIPELINED=0` stays wired straight to `cf_
 
 The console and unmapped addresses never reach either one. `cf_soc` answers them in the same cycle.
 
-#### The DRAM model
+### Caches
 
-`FixedDram` handles one request at a time across both ports. It accepts a request when idle, answers L cycles later, and can accept the next one the cycle after that. If both ports ask at once, data goes first. A data request that arrives while a fetch is in progress waits for it.
+The path from the pipeline to memory is built from parameters of `cf_soc`:
+
+```
+ imem port --> cf_icache --------------------+
+               (ICACHE_BYTES)                |
+                                             +--> cf_mem_arbiter --> memory
+ dmem port --> RAM? --> cf_dcache -----------+    (SHARED_PORT)
+                |       (DCACHE_BYTES, WRITE_BACK)
+                +-----> console, never cached
+```
+
+A size of 0 leaves the cache out. With `SHARED_PORT=0` each side gets its own memory port.
+
+Both caches are direct-mapped, 1 KB with 16-byte lines unless a parameter says otherwise:
+
+| Bits | Field |
+|---|---|
+| [31:10] | Tag |
+| [9:4] | Index, 64 lines |
+| [3:2] | Word in the line |
+| [1:0] | Byte, handled by the byte enables |
+
+A hit answers in the same cycle, so a cache that always hits gives the same cycle counts as zero-latency memory. On a miss the cache keeps `req_ready` low. The pipeline then holds its request unchanged, so the cache needs no copy of the address, mask or data. The refill reads the whole line in one burst, sets the valid bit with the last word, and the held request hits in the next cycle.
+
+| Access | Write-through (`WRITE_BACK=0`) | Write-back (`WRITE_BACK=1`) |
+|---|---|---|
+| Load hit | Same cycle | Same cycle |
+| Load miss | Refill the line | Write the old line back if it is dirty, then refill |
+| Store hit | Write one word to memory and update the line | Update the line, mark it dirty |
+| Store miss | Write one word to memory, line not loaded | Same as a load miss, then a store hit |
+
+With a memory latency of L and W words per line, a refill costs L + W cycles, a write-through store L, and a dirty eviction another L + W. There is no write buffer.
+
+#### Bursts
+
+Memory requests carry `req_len`, the number of words minus one. A read gets one `resp_valid` per word, the first L cycles after acceptance and the rest in the cycles after it. A burst write sends word k in the k-th cycle after acceptance and gets one response at the end.
+
+#### Arbiter
+
+`cf_mem_arbiter` passes one request at a time. Data goes first when both sides ask, since a waiting load holds up the whole pipe. The pipeline has at most one data access per instruction and cannot start another without fetching, so instruction fetches cannot starve. A request that memory has seen stays selected until it is accepted, even if a data request shows up in the meantime.
+
+#### FENCE and stale instructions
+
+FENCE stays a no-op. The pipeline finishes each load or store before the next one starts, there is one hart, and nothing else reads memory, so no other observer can see accesses out of order.
+
+The instruction cache does not watch stores. A program that writes over its own code can run the old instructions, and FENCE.I, which is how RISC-V software asks for that to be fixed, is still an illegal instruction here. None of the test programs modify code. In write-back mode, memory is also out of date until dirty lines are evicted; the testbench flushes them itself before it compares memory at the end of a run.
+
+### DRAM models
+
+Both models are in `verification/cocotb/dram_model.py` and handle one request at a time across both ports. They accept a request when idle and can take the next one the cycle after the last response.
+
+`FixedDram` answers L cycles after acceptance. If both ports ask at once, data goes first. A data request that arrives while a fetch is in progress waits for it.
+
+`RowDram` adds the row buffer. It has four banks with 1 KB rows (column in address bits [9:0], bank in [11:10], row above that) and leaves the last row used in each bank open:
+
+| Access | Steps | Cycles |
+|---|---|---:|
+| Row hit | controller 5, tCAS 10 | 15 |
+| Bank has no open row | controller 5, tRCD 10, tCAS 10 | 25 |
+| Another row is open (conflict) | controller 5, tRP 10, tRCD 10, tCAS 10 | 35 |
+
+These timings are placeholders in core cycles. They have the right shape and are not from a datasheet. Refresh and overlapping banks are not modelled.
 
 ### Pipeline design decisions
 
@@ -327,14 +391,16 @@ These are choices I still have to make:
 2. FPGA memory: put only the pipelined core on an FPGA, or adapt the single-cycle core to synchronous-read memory.
 3. Register-file reset: keep it for deterministic simulation, or remove it so the register file can map to LUT RAM. `make synth` both ways will show the difference.
 4. JAL in ID: JAL needs no register, so it can redirect one stage earlier with no new forwarding. `make cpi` before and after will show the gain; `sort.c` has 145 redirects.
-5. Which FPGA board to target, based on what Purdue labs have and what the open-source flow (Yosys and nextpnr) supports.
+5. Write buffer: a write-through store waits the full memory latency. A small buffer would hide most of that, at the cost of checking it on every load.
+6. Which FPGA board to target, based on what Purdue labs have and what the open-source flow (Yosys and nextpnr) supports.
 
 ## Known limitations
 
 - No CSRs, no trap handler, no interrupts.
-- FENCE is a no-op. That is correct for this single in-order hart with no caches, but will need revisiting if a cache or DMA engine is added.
+- FENCE is a no-op and FENCE.I is illegal, so self-modifying code does not work with the instruction cache on (see FENCE and stale instructions).
 - The memory model is simulation-only (combinational read).
 - Unmapped accesses are flagged in simulation only. Hardware would need a bus error response.
-- No cache, so with a realistic memory latency every fetch goes to DRAM.
+- The caches read their arrays combinationally, like `cf_mem`, so they do not map to block RAM yet.
+- Caches are direct-mapped only, block on every miss, and have no write buffer.
 - No performance counters yet (cycle, instret) visible to software. The testbench counts cycles, stalls and redirects from outside. Counters for software are planned for the benchmarking milestone.
 - The pipeline has no branch prediction, and branches and jumps resolve in EX (2-cycle penalty).

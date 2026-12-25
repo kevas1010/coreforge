@@ -1,6 +1,6 @@
 # CoreForge verification plan
 
-Scope: the single-cycle core (milestone 1) and the five-stage pipelined core (milestone 2). Both run the identical test list through the same lock-step testbench; the pipeline adds its own directed test, assertions and mutants, listed in the milestone 2 sections below.
+Scope: the single-cycle core (milestone 1) and the five-stage pipelined core (milestone 2). Both run the identical test list through the same lock-step testbench; the pipeline adds its own directed test, assertions and mutants, listed in the milestone 2 sections below. It also runs again with slow memory and with caches (Memory waits, Caches).
 
 Measured results for this plan are in [RESULTS.md](RESULTS.md). Nothing in this file is a result.
 
@@ -161,7 +161,7 @@ Every trap test puts `sb x29, 0(x28)` (x28 = console, x29 = 'X') right after the
 
 ### Pipeline assertions (`verification/sva/cf_core_pipe_sva.sv`)
 
-The single-cycle invariants (PC aligned, halt sticky, trap implies halt, PC frozen and no writes when halted, load/store exclusive, store has lanes) plus:
+The single-cycle invariants (PC aligned, halt sticky, trap implies halt, PC frozen and no writes when halted, store has lanes) plus:
 
 | Property | Rule |
 |---|---|
@@ -185,28 +185,16 @@ The testbench counts cycles, retired instructions, retired loads and stores, loa
 
 ## Memory waits
 
-### Memory benchmarks (`benchmarks/`)
-
-Each program prints a checksum and returns 0 only if it matches the value the same source gives when compiled for the host. They run on both cores in lock-step like every other program.
-
-| Program | Access pattern |
-|---|---|
-| `seq_sum.c` | 4 KB array read in order, twice |
-| `stride.c` | Every 64th byte of 16 KB, 8 passes |
-| `ptr_chase.c` | Shuffled linked list, 512 nodes over 8 KB, 4 laps |
-| `matmul.c` | 16 x 16 integer matrix multiply, with libgcc's `__mulsi3` |
-| `small_loop.c` | 8-instruction loop with no loads or stores |
-| `big_loop.c` | The same work unrolled to 4.5 KB of code, 6 passes |
-
 ### Runs with slow memory
 
 | Test | Memory | What it is for |
 |---|---|---|
 | all `[pipe]` tests | `cf_mem_resp`, 0 cycles | Must show no fetch or data stalls, so cycle counts are the same as before the handshake |
-| `test_rtl_latency` | `cf_mem_resp`, 3 cycles | The RTL responder with a delay |
-| `test_latency` | `RandomMemory`, 0 to 8 cycles, ready dropped at random | The stall logic. 3 seeds per program by default, 100 with `make latency` |
+| `test_rtl_latency` | `cf_mem_resp`, 3 cycles, without and with caches | The RTL responder with a delay |
+| `test_latency` | `RandomMemory`, 0 to 8 cycles, ready dropped at random | The stall logic, on four builds: no cache, instruction cache, both caches, both with write-back. 3 seeds per program by default; `make latency` runs 100 (10 for matmul) |
 | `test_latency_random_program` | `RandomMemory` | 20 random programs, 5 of them with misaligned accesses |
-| `test_dram` | `FixedDram`, 20 cycles (`make cpi` runs 10, 20 and 50) | The CPI split |
+| `test_dram` | `FixedDram`, 20 cycles (`make dram` runs 10, 20 and 50) | The CPI split |
+| `test_dram_rows` | `RowDram` | The row-buffer model behind the caches |
 
 `memwait.S` holds the directed sequences for this: a consumer frozen in EX while its producer leaves WB, a load-use pair stuck behind a store, a branch resolved while MEM waits, and ECALL behind a waiting store.
 
@@ -239,6 +227,44 @@ On top of the lock-step comparison, these runs check that:
 ### Handshake mutants
 
 Ten `mem_*` mutants: the PC moves during an IF wait, a stale fetch is accepted after a redirect, a killed request changes address, fetch continues after a halt, MEM/WB is not bubbled during a wait, a load or store retires on acceptance instead of on the response, a store is sent twice, a frozen EX loses its forwarded value (rs1 and rs2), and a load-use stall is counted on every frozen cycle.
+
+## Caches
+
+`test_icache_unit` and `test_dcache_unit` drive one cache at a time with 5,000 accesses per run in a mix of sequential, random and conflicting addresses. `RandomMemory` answers the misses. Each is built with three geometries (size and line size), and the data cache in both write modes. Every access checks:
+
+- the data, against a plain byte array
+- hit or miss, against `CacheRef`, a small Python model of a direct-mapped cache
+- with write-through, that the word is in memory when the store completes
+
+At the end the data cache test pushes out the dirty lines and compares all of memory. Each test resets halfway and starts over with different memory contents, so a line that survives reset shows up as wrong data.
+
+In the full core the lock-step comparison already catches a wrong load or instruction. These runs add `CacheRef` on the retired loads and stores, so a cache that returns the right data but misses when it should hit also fails, and they compare final memory with the reference model after flushing dirty lines.
+
+### Cache and arbiter mutants
+
+| Group | Bugs planted |
+|---|---|
+| Instruction cache | index from the wrong bits, a tag bit ignored, valid never set, wrong word returned, refill into the wrong line, valid bits kept across reset |
+| Data cache | store hit leaves the cached word stale, wrong byte mask, write-back to the new address, dirty never cleared, dirty never set |
+| Arbiter and decode | data can lock out fetch, a waiting request swapped for another, console stores treated as RAM |
+
+### Average memory access time check
+
+`scripts/sweep.py` works out the stall cycles from the miss counts alone and compares them with what the core counted, for every benchmark on fixed-latency DRAM:
+
+`refill cycles = instruction misses x (L + W) + cycles waiting behind a data request`
+
+`data stalls = load misses x (L + W) + stores x L + cycles waiting behind a fetch` (write-through)
+
+`data stalls = (misses + write-backs) x (L + W) + cycles waiting behind a fetch` (write-back)
+
+A difference above 1% (plus 50 cycles for short runs) stops the sweep.
+
+### Still missing for the memory system
+
+- Functional coverage bins for cache events: eviction of a dirty line by a load and by a store, a refill that is no longer needed after a redirect, both sides missing in the same cycle.
+- Assertions inside the caches and the arbiter. The checks there are all in the testbench.
+- Self-modifying code, which is not supported with an instruction cache.
 
 ### Still missing for the pipeline
 
@@ -274,6 +300,14 @@ Pipeline-specific:
 - Flushing IF/ID but not ID/EX on a redirect, so one wrong-path instruction runs.
 - Branch target computed with the PC of the wrong stage.
 - A store younger than a trapping instruction reaching memory, or the trapping store itself.
+
+With memory that waits:
+
+- A fetch that was sent before a redirect being accepted as the target instruction.
+- A store sent again because the pipe is still frozen on it.
+- An instruction frozen in EX losing a forwarded value once its producer has left WB.
+- One cycle counted under two causes, so the CPI split does not add up.
+- A dirty line written back to the address of the line replacing it.
 
 ## Debugging a failing test
 

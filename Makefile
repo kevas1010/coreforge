@@ -12,7 +12,7 @@ help:
 	@echo "make cpi         CPI per program from the last regression, both cores"
 	@echo "make dram        pipeline CPI split by cause at DRAM latency 10, 20 and 50"
 	@echo "make latency     random-latency memory, 100 seeds per program (10 for matmul), four builds"
-	@echo "make sweep       benchmarks across cache and DRAM settings, writes benchmarks/results/"
+	@echo "make sweep       benchmarks across cache and DRAM settings, writes benchmarks/results/ and the chart"
 	@echo "make bench       memory benchmarks only, then the CPI report"
 	@echo "make quick       directed + trap tests only (about 10 s)"
 	@echo "make coverage    regression with code coverage, then coverage reports"
@@ -77,6 +77,7 @@ latency: programs
 
 sweep: programs
 	python3 scripts/sweep.py
+	python3 scripts/plot_cpi.py
 
 mutation: programs
 	python3 scripts/mutation_smoke.py
