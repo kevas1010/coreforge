@@ -2,9 +2,53 @@
 
 Every number here came from a command that was actually run, with the tool versions listed. If you rerun something and get a different number, replace the entry and note the date and machine. Anything not measured yet is in the "Not measured" section at the bottom, not here.
 
+## Local rerun under WSL2 (2026-12-25)
+
+Everything on `main` rerun on my own PC and compared with the cloud numbers in the sections below. Every test count, cycle count and CPI came out the same. The only differences are small synthesis changes that follow the Yosys version.
+
+| | |
+|---|---|
+| Machine | Windows 11, WSL2 (kernel 6.6.87.2), Ubuntu 24.04.3, Intel Core Ultra 7 255H |
+| Simulation | Verilator 5.020, cocotb 1.9.2, Python 3.12.3, pytest 9.2.0 |
+| Compiler | riscv64-unknown-elf-gcc 13.2.0 |
+| Synthesis | Yosys 0.72 and 0.71 through `yowasp-yosys` |
+
+The regression, the DRAM runs and the mutation check were split over several processes, so their run times are not comparable with the single-process ones below.
+
+| Check | Commit | Local | Cloud |
+|---|---|---|---|
+| `make lint` | `6d53c27` | no warnings | no warnings |
+| Regression with coverage | `6d53c27` | 422 passed, 18 skipped | 422 passed, 18 skipped |
+| Zero-latency CPI, all programs and six benchmarks | `6d53c27` | 1.162 overall, every row the same | 1.162 overall |
+| Random-latency slowdown, six benchmarks | `6d53c27` | same cycle counts | see below |
+| DRAM at 10, 20 and 50 cycles, 18 runs | `6d53c27` | same cycles and CPI split | see below |
+| Mutation check, assertions on / off | `6d53c27` | 38 of 38 / 38 of 38 | 38 of 38 / 38 of 38 |
+| Regression, milestone 0 benchmarks | `486d5a5` | 285 passed | 285 passed |
+| Regression, milestone 2 | `9287d16` | 273 passed | 273 passed |
+
+Functional coverage on `6d53c27` is 181 of 181 bins on both cores. Line and toggle coverage is 351 of 369 (95%) for the single-cycle core and 530 of 570 (92%) for the pipeline. There is no recorded cloud number for this commit to compare those with.
+
+### Synthesis and the Yosys version
+
+`requirements.txt` accepts any `yowasp-yosys` from 0.50 on, so two machines can end up with different versions. Running both here reproduces the recorded numbers: milestone 2 with 0.71, and the ready/valid pipeline with 0.72.
+
+| iCE40 SB_LUT4 | Yosys 0.71 | Yosys 0.72 | Recorded |
+|---|---:|---:|---:|
+| Milestone 2, pipeline | 3,285 | 3,283 | 3,285 |
+| Milestone 2, single-cycle | 3,068 | 3,061 | 3,068 |
+| Ready/valid ports, pipeline (`729d053`) | 3,563 | 3,565 | 3,565 |
+| Current `main`, pipeline (`6d53c27`) | 3,588 | 3,572 | not recorded |
+| Current `main`, single-cycle (`6d53c27`) | 3,079 | 3,076 | not recorded |
+
+Generic cells on `6d53c27` are 9,161 for the pipeline and 6,406 for the single-cycle core, with either version.
+
+### Cache branch
+
+The open cache and row-buffer DRAM branch (pull request 2, commit `4c8a2df`) was run too. It is not on `main`. Its results match the ones it reports: 502 tests passed, the 120-run sweep wrote a `sweep.csv` identical to the committed one, the DRAM table at 10, 20 and 50 cycles is the same, the 100-seed latency run passed (136 tests), and 51 of 51 mutants were caught with assertions on and off.
+
 ## Fixed-latency DRAM and stall counters (2026-12-25)
 
-The testbench's DRAM model sits in front of both pipeline ports with no caches: one channel, one request at a time, data before fetch when both arrive together. The pipeline now counts fetch stall and data stall cycles. All runs were on the GitHub Actions `ubuntu-24.04` runner with the same tool versions as below, not on my laptop yet.
+The testbench's DRAM model sits in front of both pipeline ports with no caches: one channel, one request at a time, data before fetch when both arrive together. The pipeline now counts fetch stall and data stall cycles. All runs were on the GitHub Actions `ubuntu-24.04` runner with the same tool versions as below. The local rerun is in the section above.
 
 ### Regression and mutation check
 
@@ -60,7 +104,7 @@ What the numbers say:
 
 ## Ready/valid memory ports on the pipeline (2026-12-25)
 
-The pipeline's instruction and data ports now use a request/response handshake, so memory can take any number of cycles. Run on the GitHub Actions `ubuntu-24.04` runner with the same tool versions as the benchmark baseline below, not on my laptop yet.
+The pipeline's instruction and data ports now use a request/response handshake, so memory can take any number of cycles. Run on the GitHub Actions `ubuntu-24.04` runner with the same tool versions as the benchmark baseline below. The local rerun of current `main` is at the top of this file.
 
 ### Lint and regression
 
@@ -124,7 +168,7 @@ The extra logic is the fetch state machine, its address register and the freeze 
 
 Six C programs in `benchmarks/` that each stress memory in a known way. This run sets the baseline: memory still answers in zero cycles, so every cycle the pipeline loses here is a load-use stall or a branch redirect. Once memory has latency, the same programs show what memory costs.
 
-Run on the GitHub Actions `ubuntu-24.04` runner by the CI workflow (`make coverage`, then `make cpi`), not on my laptop yet. Verilator 5.020, riscv64-unknown-elf-gcc 13.2.0, cocotb 1.9.2.
+Run on the GitHub Actions `ubuntu-24.04` runner by the CI workflow (`make coverage`, then `make cpi`). The local rerun is at the top of this file. Verilator 5.020, riscv64-unknown-elf-gcc 13.2.0, cocotb 1.9.2.
 
 Regression: 285 passed, 0 failed. That is the 273 from milestone 2 plus the six benchmarks on each core.
 
@@ -387,4 +431,3 @@ The 992 reset flip-flops are the 31 x 32-bit register file. Because the register
 - Anything on physical hardware
 - Fmax of either core, so no wall-clock comparison between them
 - Docker image build (the Dockerfile is untested)
-- Any result on a local machine (WSL2)
