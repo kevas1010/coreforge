@@ -201,6 +201,12 @@ The pipeline's memory ports now use a handshake (see ARCHITECTURE.md, "Memory ha
 
 The responder drives `0xDEADBEEF` on its read data whenever `resp_valid` is low, so a core that uses data before the response gets wrong results instead of lucky right ones.
 
+### Stall counters and the DRAM model
+
+The testbench records `stall_fetch` and `stall_mem` with the other counters and, on every pipeline run that halts normally, checks that the cycle count equals instructions + 4 + load-use stalls + 2 x redirects + fetch stalls + data stalls. That runs at zero latency, under random delays, at a fixed 3 cycles and behind the DRAM model, so the counters are checked in every situation that makes the pipeline wait. Three mutants break the counters (count a fetch bubble that a redirect throws away, miss the first cycle of a data wait, count a load-use stall again while frozen); the formula check catches them.
+
+The directed programs and sort.c run behind 20-cycle DRAM in every regression (`test_dram_program`). The benchmark sweep at 10, 20 and 50 cycles takes much longer, so it runs with `make dram`, or in CI when a pull request gets the `dram-sweep` label.
+
 ### Handshake mutants
 
 Eight mutants in `scripts/mutation_smoke.py`: PC moves while a fetch is outstanding, a stale fetch is used after a redirect, fetch ignores `req_ready`, MEM/WB isn't bubbled during a data wait, EX/MEM isn't frozen, a frozen EX keeps a stale operand, IF/ID keeps moving during a data wait, and a load leaves MEM before its response. Most of them can only be caught by the slow-memory tests, because at zero latency the code they break never runs.

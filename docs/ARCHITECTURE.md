@@ -295,7 +295,31 @@ When MEM starts waiting, the instruction in WB still finishes that cycle, and th
 
 ### Counting cycles
 
-`stall_load_use` and `flush_redirect` only count on cycles where the pipeline moves, so a stall or redirect that sits in a frozen pipeline is counted once.
+Every cycle the pipeline loses has exactly one cause, and each cause has a strobe on the core:
+
+| Strobe | Counts | Cost |
+|---|---|---|
+| `stall_load_use` | a load-use stall, on a cycle where the pipeline moves | 1 cycle |
+| `flush_redirect` | a taken branch or jump, on a cycle where the pipeline moves | 2 cycles |
+| `stall_fetch` | a bubble that IF made while waiting for an instruction, when it moves into EX | 1 cycle |
+| `stall_mem` | every cycle MEM waits for a load or store | 1 cycle |
+
+So on a program that halts normally:
+
+```
+cycles = instructions + 4 + load-use stalls + 2 x redirects + fetch stall cycles + data stall cycles
+```
+
+The testbench checks this on every pipeline run, with any memory latency. Two details keep it exact. A fetch bubble is counted when it moves into EX, not when IF makes it, because a redirect or a halt can throw it away first, and then it costs nothing. And the first two strobes only count on cycles where the pipeline moves, so a stall or redirect that sits in a frozen pipeline is counted once. An assertion checks that at most one of `stall_load_use`, `stall_fetch` and `stall_mem` fires in any cycle.
+
+### DRAM timing model
+
+`DramModel` in `verification/cocotb/tb_core.py` sits in front of both pipeline ports through the responders' `resp_en` inputs:
+
+- One channel serves one request at a time, in the order requests were accepted. Each takes a fixed number of cycles (`CF_DRAM_LATENCY`) from when the channel starts on it.
+- When a fetch and a load or store are accepted in the same cycle, the data request goes first and the fetch waits behind it.
+- Console accesses don't go to DRAM. They answer on the next cycle.
+- The model only decides when each response goes out. The data still comes from `cf_mem`, read when the request was accepted, so there is one copy of memory, and the reference model stays the only judge of correct results. A row-buffer model can replace the fixed latency later without touching the RTL.
 
 ## Open decisions
 

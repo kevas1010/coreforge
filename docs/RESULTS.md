@@ -2,6 +2,62 @@
 
 Every number here came from a command that was actually run, with the tool versions listed. If you rerun something and get a different number, replace the entry and note the date and machine. Anything not measured yet is in the "Not measured" section at the bottom, not here.
 
+## Fixed-latency DRAM and stall counters (2026-12-25)
+
+The testbench's DRAM model sits in front of both pipeline ports with no caches: one channel, one request at a time, data before fetch when both arrive together. The pipeline now counts fetch stall and data stall cycles. All runs were on the GitHub Actions `ubuntu-24.04` runner with the same tool versions as below, not on my laptop yet.
+
+### Regression and mutation check
+
+`make coverage`: 422 passed, 18 skipped. The 7 new runs are the directed programs and sort.c behind 20-cycle DRAM; the 18 skipped are the benchmark sweep, which runs separately. Every pipeline run that halts normally now checks cycles = instructions + 4 + load-use stalls + 2 x redirects + fetch stalls + data stalls, and it held on every one, at zero latency, under random delays, at a fixed 3 cycles and behind DRAM.
+
+Mutation check: 38 of 38 caught with assertions on, and 38 of 38 with them off. The 3 new counter mutants were all caught by the cycle formula check in the slow-memory tests.
+
+### Benchmarks behind DRAM (`make dram`)
+
+CPI split into 1 per instruction plus cycles per instruction lost to each cause. The formula held exactly on all 18 runs. Load-use stalls were 0 on every run, so that column is left out.
+
+10-cycle DRAM:
+
+| Benchmark | Cycles | CPI | + redirects | + fetch stalls | + data stalls |
+|---|---:|---:|---:|---:|---:|
+| seq_sum | 402,160 | 16.234 | 0.498 | 10.247 | 4.488 |
+| stride | 461,952 | 16.581 | 0.461 | 9.641 | 5.479 |
+| ptr_chase | 357,019 | 16.234 | 0.399 | 9.359 | 5.476 |
+| matmul | 1,485,680 | 14.265 | 0.418 | 11.111 | 1.735 |
+| small_loop | 408,322 | 12.389 | 0.251 | 11.118 | 0.020 |
+| big_loop | 274,124 | 11.041 | 0.005 | 10.011 | 0.025 |
+
+20-cycle DRAM:
+
+| Benchmark | Cycles | CPI | + redirects | + fetch stalls | + data stalls |
+|---|---:|---:|---:|---:|---:|
+| seq_sum | 773,370 | 31.218 | 0.498 | 20.246 | 9.473 |
+| stride | 889,612 | 31.932 | 0.461 | 18.905 | 11.565 |
+| ptr_chase | 687,659 | 31.269 | 0.399 | 18.310 | 11.559 |
+| matmul | 2,845,420 | 27.321 | 0.418 | 22.239 | 3.663 |
+| small_loop | 779,552 | 23.652 | 0.251 | 22.360 | 0.041 |
+| big_loop | 523,354 | 21.080 | 0.005 | 20.023 | 0.052 |
+
+50-cycle DRAM:
+
+| Benchmark | Cycles | CPI | + redirects | + fetch stalls | + data stalls |
+|---|---:|---:|---:|---:|---:|
+| seq_sum | 1,887,000 | 76.172 | 0.498 | 50.244 | 24.429 |
+| stride | 2,172,592 | 77.982 | 0.461 | 46.698 | 29.823 |
+| ptr_chase | 1,679,579 | 76.372 | 0.399 | 45.165 | 29.809 |
+| matmul | 6,924,640 | 66.488 | 0.418 | 55.624 | 9.446 |
+| small_loop | 1,893,242 | 57.442 | 0.251 | 56.087 | 0.105 |
+| big_loop | 1,271,044 | 51.196 | 0.005 | 50.059 | 0.132 |
+
+What the numbers say:
+
+- Without caches, fetch dominates. Every instruction waits about one DRAM latency to be fetched, so CPI is close to L + 1 plus whatever data stalls add. big_loop, with almost no branches or data accesses, is 11.0, 21.1 and 51.2 at L = 10, 20 and 50.
+- small_loop loses about 2.4 more fetch cycles per instruction than big_loop at L = 20. At each loop branch the fetch already in flight for the fall-through path has to finish and be thrown away before the target can be fetched. That is the cost of discarding instead of cancelling.
+- Each data access costs close to twice the latency: seq_sum loses 9.47 cycles per instruction at L = 20 with 0.25 memory accesses per instruction, about 38 cycles each. With one channel, a load usually arrives while the next fetch is already being served, and waits for it.
+- The access pattern still makes no difference: seq_sum, stride and ptr_chase all land near the same CPI, because without a cache every access costs the same. That changes with a cache.
+- Load-use stalls disappear behind slow memory. Fetch bubbles separate every instruction from the next, so an instruction never sits right behind the load it depends on.
+- The redirect column is the same as at zero latency, as it should be: each redirect still flushes two slots, and any extra fetch time goes in the fetch column.
+
 ## Ready/valid memory ports on the pipeline (2026-12-25)
 
 The pipeline's instruction and data ports now use a request/response handshake, so memory can take any number of cycles. Run on the GitHub Actions `ubuntu-24.04` runner with the same tool versions as the benchmark baseline below, not on my laptop yet.

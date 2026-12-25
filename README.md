@@ -72,7 +72,7 @@ On WSL2, keep the repo in the Linux filesystem (for example `~/coreforge`) rathe
 The goal is to measure how many cycles the pipeline loses waiting on memory. Today both IF and MEM read `cf_mem` combinationally, so memory never stalls the core.
 
 - [x] Ready/valid handshake on the instruction and data ports, with the pipeline stalling IF or freezing the whole pipe while it waits, verified with random-latency memory
-- [ ] DRAM timing model in the cocotb testbench: fixed latency first, then row-buffer hits, misses and conflicts
+- [ ] DRAM timing model in the cocotb testbench: fixed latency first (done), then row-buffer hits, misses and conflicts
 - [ ] 1 KB direct-mapped instruction cache, unit-tested against a Python reference cache
 - [ ] Direct-mapped data cache, write-through first, then write-back
 - [ ] Cycle, stall, hit and miss counters, with CPI split into hazard stalls, branch redirects, fetch stalls and data stalls on small C benchmarks
