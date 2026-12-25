@@ -11,6 +11,7 @@ help:
 	@echo "make test        full regression on both cores (directed, trap, random, ALU unit)"
 	@echo "make cpi         cycles, CPI, stalls and flushes per program on both cores"
 	@echo "make bench       memory benchmarks only, then the CPI report"
+	@echo "make dram        benchmarks behind 10, 20 and 50-cycle DRAM, then the CPI report (slow)"
 	@echo "make quick       directed + trap tests only (about 10 s)"
 	@echo "make coverage    regression with code coverage, then coverage reports"
 	@echo "make waves T=mem CORE=pipe   one directed test or benchmark with a VCD dump (CORE=sc or pipe)"
@@ -41,6 +42,10 @@ bench: programs
 	cd verification/cocotb && $(PYTEST) -q -k bench
 	python3 scripts/cpi_report.py
 
+dram: programs
+	cd verification/cocotb && CF_DRAM_SWEEP=1 $(PYTEST) -q -k dram_sweep
+	python3 scripts/cpi_report.py
+
 T ?= mem
 CORE ?= pipe
 BENCHMARKS := $(basename $(notdir $(wildcard benchmarks/*.c)))
@@ -69,4 +74,4 @@ iss: programs
 clean:
 	rm -rf build
 
-.PHONY: help lint programs test quick coverage bench waves synth mutation iss cpi clean
+.PHONY: help lint programs test quick coverage bench dram waves synth mutation iss cpi clean

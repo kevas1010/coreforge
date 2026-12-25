@@ -58,7 +58,16 @@ module cf_soc #(
   // debug / performance
   output logic [31:0] dbg_pc,
   output logic        stall_load_use,
-  output logic        flush_redirect
+  output logic        flush_redirect,
+  output logic        stall_fetch,
+  output logic        stall_mem,
+
+  // memory activity, for the testbench's DRAM timing model
+  output logic        dbg_imem_accept,   // a fetch request was accepted this cycle
+  output logic        dbg_imem_resp,     // a fetch response was taken this cycle
+  output logic        dbg_dmem_accept,   // a load or store request was accepted this cycle
+  output logic        dbg_dmem_resp,     // a load or store response was taken this cycle
+  output logic        dbg_dmem_io        // the accepted data request is to the console, not RAM
 );
 
   localparam logic [31:0] CONSOLE_ADDR = 32'h1000_0000;
@@ -69,6 +78,7 @@ module cf_soc #(
   logic [3:0]  dmem_be;
   logic        i_access;   // an instruction fetch happens this cycle
   logic        d_access;   // a load or store happens this cycle
+  logic        i_resp, d_resp;  // a response is taken this cycle
 
   // --- address decode --------------------------------------------------------
   logic sel_ram, sel_console;
@@ -89,7 +99,7 @@ module cf_soc #(
       .halted, .trapped, .trap_cause,
       .ret_valid, .ret_trap, .ret_pc, .ret_insn, .ret_rd, .ret_rd_wdata, .ret_next_pc,
       .ret_mem_addr, .ret_mem_rmask, .ret_mem_wmask, .ret_mem_wdata,
-      .dbg_pc, .stall_load_use, .flush_redirect
+      .dbg_pc, .stall_load_use, .flush_redirect, .stall_fetch, .stall_mem
     );
 
     cf_mem_resp #(.LATENCY(MEM_LATENCY)) u_iresp (
@@ -117,6 +127,9 @@ module cf_soc #(
       .accept     (d_access),
       .mem_rdata  (d_mem_rdata)
     );
+
+    assign i_resp = imem_resp_valid && imem_resp_ready;
+    assign d_resp = dmem_resp_valid && dmem_resp_ready;
   end else begin : g_core
     logic dmem_re, dmem_we_strobe;
 
@@ -127,7 +140,7 @@ module cf_soc #(
       .halted, .trapped, .trap_cause,
       .ret_valid, .ret_trap, .ret_pc, .ret_insn, .ret_rd, .ret_rd_wdata, .ret_next_pc,
       .ret_mem_addr, .ret_mem_rmask, .ret_mem_wmask, .ret_mem_wdata,
-      .stall_load_use, .flush_redirect
+      .stall_load_use, .flush_redirect, .stall_fetch, .stall_mem
     );
 
     assign imem_rdata = i_mem_rdata;
@@ -135,6 +148,8 @@ module cf_soc #(
     assign dmem_we    = dmem_we_strobe;
     assign i_access   = !halted;
     assign d_access   = dmem_re || dmem_we_strobe;
+    assign i_resp     = i_access;
+    assign d_resp     = d_access;
     assign dbg_pc     = imem_addr;
   end
 
@@ -150,6 +165,12 @@ module cf_soc #(
   );
 
   assign console_valid = d_access && dmem_we && sel_console && dmem_be[0];
+
+  assign dbg_imem_accept = i_access;
+  assign dbg_imem_resp   = i_resp;
+  assign dbg_dmem_accept = d_access;
+  assign dbg_dmem_resp   = d_resp;
+  assign dbg_dmem_io     = d_access && !sel_ram;
   assign console_data  = dmem_wdata[7:0];
 
 `ifndef SYNTHESIS

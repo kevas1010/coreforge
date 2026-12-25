@@ -86,7 +86,9 @@ module cf_core_pipe
   // performance / debug
   output logic [31:0] dbg_pc,
   output logic        stall_load_use,
-  output logic        flush_redirect
+  output logic        flush_redirect,
+  output logic        stall_fetch,    // a fetch bubble moves into EX (one lost cycle)
+  output logic        stall_mem       // the pipeline is frozen waiting on a load or store
 );
 
   // ===========================================================================
@@ -94,6 +96,7 @@ module cf_core_pipe
   // ===========================================================================
   typedef struct packed {
     logic        valid;
+    logic        fetch_bubble;  // bubble because the fetch hadn't returned (for the counter)
     logic [31:0] pc;
     logic [31:0] instr;
   } if_id_t;
@@ -439,6 +442,15 @@ module cf_core_pipe
   assign stall_load_use = stall && !flush && !halted && adv;
   assign flush_redirect = ex_redirect && !halted && adv;
 
+  // Memory stall counters. Each cycle lost to memory is counted once:
+  //  * stall_mem: every cycle MEM waits, since each one puts a bubble in WB.
+  //  * stall_fetch: a bubble that IF made while waiting for an instruction,
+  //    counted when it moves into EX. Counting it there rather than when it
+  //    was made skips bubbles that a redirect or a halt throws away anyway,
+  //    which keeps the cycle formula in docs/ARCHITECTURE.md exact.
+  assign stall_mem   = mem_wait && !halted;
+  assign stall_fetch = adv && !flush && !stall && !halted && !if_id.valid && if_id.fetch_bubble;
+
   // ===========================================================================
   // Sequential logic
   // ===========================================================================
@@ -451,6 +463,7 @@ module cf_core_pipe
       d_pending   <= 1'b0;
       fetch_stop  <= 1'b0;
       if_id.valid <= 1'b0;
+      if_id.fetch_bubble <= 1'b0;
       id_ex.valid <= 1'b0;
       ex_mem.valid <= 1'b0;
       mem_wb.valid <= 1'b0;
@@ -475,21 +488,26 @@ module cf_core_pipe
         if (ex_redirect) begin
           pc          <= ex_target;
           if_id.valid <= 1'b0;
+          if_id.fetch_bubble <= 1'b0;
         end else if (ex_stop) begin
           fetch_stop  <= 1'b1;
           if_id.valid <= 1'b0;
+          if_id.fetch_bubble <= 1'b0;
         end else if (stall) begin
           // hold pc and if_id
         end else if (fetch_stop) begin
           if_id.valid <= 1'b0;
+          if_id.fetch_bubble <= 1'b0;
         end else if (if_got) begin
           pc          <= pc + 32'd4;
           if_id.valid <= 1'b1;
+          if_id.fetch_bubble <= 1'b0;
           if_id.pc    <= pc;
           if_id.instr <= imem_rdata;
         end else begin
           // waiting for the fetch: hold pc, bubble into ID
           if_id.valid <= 1'b0;
+          if_id.fetch_bubble <= 1'b1;
         end
       end
 

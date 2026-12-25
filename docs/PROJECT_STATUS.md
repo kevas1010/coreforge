@@ -49,6 +49,8 @@ Last updated: 2026-12-25. States used below:
 | Memory benchmarks and zero-latency baseline (`benchmarks/`, `make bench`) | done | first step of the memory system; numbers in RESULTS.md, measured in CI |
 | Ready/valid memory ports on the pipeline, with IF wait and MEM freeze | done | zero-latency cycle counts unchanged; passes with random and fixed latency |
 | Handshake assertions and mutants (8) | done | all caught, also with assertions disabled |
+| Fetch and data stall counters, cycle formula checked on every pipeline run | done | 3 counter mutants, all caught |
+| Fixed-latency DRAM timing model in the testbench (`make dram`) | done | benchmarks measured at 10, 20 and 50 cycles in CI; row-buffer model next |
 | Pipeline synthesis (generic, iCE40) | done | no place and route |
 | Pipeline-specific functional coverage bins (forwarding paths, stalls, flushes) | todo | counted, not yet bins |
 | Random programs with backward branches (loops) | todo | |

@@ -4,13 +4,15 @@ every program the last regression ran (reads build/sim/<core>/<test>/stats.json)
 Writes the same tables to build/cpi_report.md.
 
 The second table covers the memory benchmarks (benchmarks/*.c) and splits the
-pipeline's CPI into where the cycles went. With today's zero-latency memory
-the pipeline cycle count should be exactly
+pipeline's CPI into where the cycles went. The pipeline cycle count should be
+exactly
 
     cycles = instructions + 4 (pipeline fill) + load-use stalls + 2 x redirects
+             + fetch stall cycles + data stall cycles
 
-and the "formula" column checks that for every benchmark. Once memory can
-stall the core, the stall counters join this formula.
+and the "formula" column checks that for every benchmark. With zero-latency
+memory the last two are 0. After `make dram`, one more table per DRAM latency
+shows the same split with the fixed-latency DRAM model in front of the core.
 """
 import json
 from pathlib import Path
@@ -20,7 +22,8 @@ FILL = 4  # cycles before the first instruction reaches WB
 
 
 def expected_pipe_cycles(s):
-    return s["retired"] + FILL + s["load_use_stalls"] + 2 * s["redirect_flushes"]
+    return (s["retired"] + FILL + s["load_use_stalls"] + 2 * s["redirect_flushes"]
+            + s.get("fetch_stall_cycles", 0) + s.get("data_stall_cycles", 0))
 
 
 rows = {}
@@ -85,6 +88,26 @@ if bench and slow:
         if name in slow:
             s = slow[name]
             lines.append(f"| {name} | {pp['cycles']} | {s['cycles']} | {s['cycles']/pp['cycles']:.2f}x |")
+
+# Benchmarks behind the fixed-latency DRAM model (make dram).
+for d in sorted((ROOT / "build" / "sim").glob("pipe_dram*"), key=lambda p: int(p.name[len("pipe_dram"):])):
+    runs = {f.parent.name[len("bench_"):]: json.loads(f.read_text())
+            for f in sorted(d.glob("bench_*/stats.json"))}
+    if not runs:
+        continue
+    lat = d.name[len("pipe_dram"):]
+    lines += ["", f"Benchmarks with {lat}-cycle DRAM and no caches. CPI split into 1 per instruction "
+              "plus cycles per instruction lost to each cause:", "",
+              "| benchmark | instr | cycles | CPI | + load-use | + redirects | + fetch stalls "
+              "| + data stalls | formula |",
+              "|---|---:|---:|---:|---:|---:|---:|---:|---|"]
+    for name, s in runs.items():
+        n = s["retired"]
+        diff = s["cycles"] - expected_pipe_cycles(s)
+        lines.append(f"| {name} | {n} | {s['cycles']} | {s['cycles']/n:.3f} | "
+                     f"{s['load_use_stalls']/n:.3f} | {2*s['redirect_flushes']/n:.3f} | "
+                     f"{s['fetch_stall_cycles']/n:.3f} | {s['data_stall_cycles']/n:.3f} | "
+                     f"{'ok' if diff == 0 else f'off by {diff}'} |")
 
 text = "\n".join(lines) + "\n"
 (ROOT / "build" / "cpi_report.md").write_text(text)
