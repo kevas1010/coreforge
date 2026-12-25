@@ -1,0 +1,12 @@
+# Needs a Yosys build with the slang SystemVerilog frontend (read_slang),
+# e.g. `pip install yowasp-yosys` then `yowasp-yosys -s <this file>`.
+# Yosys 0.33 from Ubuntu 24.04 cannot parse `module m import pkg::*;`.
+# Generic (technology-independent) logic synthesis of the five-stage pipelined core.
+# Memories are outside cf_core_pipe, so this measures the core logic only:
+# decoder, ALU, branch unit, LSU, register file (as flip-flops), PC.
+#
+# Run from the repository root:  yosys -s synthesis/yosys/synth_core_sc.ys
+read_slang --threads 1 -D SYNTHESIS --top cf_core_pipe rtl/core/cf_pkg.sv rtl/core/cf_decoder.sv rtl/core/cf_imm_gen.sv rtl/core/cf_alu.sv rtl/core/cf_branch_unit.sv rtl/core/cf_regfile.sv rtl/core/cf_lsu.sv rtl/core/cf_core_pipe.sv
+hierarchy -check -top cf_core_pipe
+synth -top cf_core_pipe -flatten
+tee -o build/synth/core_pipe_generic_stat.txt stat

@@ -1,0 +1,65 @@
+# CoreForge top-level Makefile. Run `make help` for the list of targets.
+
+PYTEST  ?= python3 -m pytest
+YOSYS   ?= yowasp-yosys
+RTL     := $(shell cat scripts/rtl_files.txt)
+SVA     := verification/sva/cf_core_sc_sva.sv verification/sva/cf_core_pipe_sva.sv
+
+help:
+	@echo "make lint        Verilator lint (-Wall) of the RTL and assertions"
+	@echo "make programs    assemble/compile the directed test programs"
+	@echo "make test        full regression on both cores (directed, trap, random, ALU unit)"
+	@echo "make cpi         cycles, CPI, stalls and flushes per program on both cores"
+	@echo "make quick       directed + trap tests only (about 10 s)"
+	@echo "make coverage    regression with code coverage, then coverage reports"
+	@echo "make waves T=mem CORE=pipe   one directed test with a VCD dump (CORE=sc or pipe)"
+	@echo "make synth       Yosys logic synthesis of both cores (generic + iCE40)"
+	@echo "make mutation    inject known bugs and check the tests catch them"
+	@echo "make iss T=mem   run a program on the Python reference model only"
+	@echo "make clean       delete build/"
+
+lint:
+	verilator --lint-only -Wall --assert --top-module cf_soc -GPIPELINED=0 $(RTL) $(SVA)
+	verilator --lint-only -Wall --assert --top-module cf_soc -GPIPELINED=1 $(RTL) $(SVA)
+
+programs:
+	$(MAKE) -s -C verification/programs
+
+test: programs
+	cd verification/cocotb && $(PYTEST) -q
+
+quick: programs
+	cd verification/cocotb && $(PYTEST) -q -k "directed or c_sort or trap or ebreak or branch_not"
+
+coverage: programs
+	rm -rf build/sim
+	cd verification/cocotb && CF_CODE_COVERAGE=1 $(PYTEST) -q
+	python3 scripts/coverage_report.py
+
+T ?= mem
+CORE ?= pipe
+waves: programs
+	cd verification/cocotb && CF_WAVES=1 $(PYTEST) -q -k "directed and $(T) and $(CORE)"
+	@echo "waveform: build/sim/$(CORE)/directed_$(T)/dump.vcd  (open with: gtkwave build/sim/$(CORE)/directed_$(T)/dump.vcd)"
+
+synth:
+	mkdir -p build/synth
+	$(YOSYS) -q -s synthesis/yosys/synth_core_sc.ys
+	$(YOSYS) -q -s synthesis/yosys/synth_core_sc_ice40.ys
+	$(YOSYS) -q -s synthesis/yosys/synth_core_pipe.ys
+	$(YOSYS) -q -s synthesis/yosys/synth_core_pipe_ice40.ys
+	@cat build/synth/core_*_stat.txt
+
+cpi:
+	python3 scripts/cpi_report.py
+
+mutation: programs
+	python3 scripts/mutation_smoke.py
+
+iss: programs
+	python3 scripts/run_iss.py build/programs/$(T).hex
+
+clean:
+	rm -rf build
+
+.PHONY: help lint programs test quick coverage waves synth mutation iss cpi clean

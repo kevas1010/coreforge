@@ -1,0 +1,44 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            verilator gcc-riscv64-unknown-elf binutils-riscv64-unknown-elf make g++
+          pip3 install --break-system-packages -r requirements.txt
+
+      - name: Tool versions
+        run: |
+          verilator --version
+          riscv64-unknown-elf-gcc --version | head -1
+          python3 -c "import cocotb; print('cocotb', cocotb.__version__)"
+          yowasp-yosys -V
+
+      - name: Lint
+        run: make lint
+
+      - name: Regression with coverage
+        run: make coverage
+
+      - name: Synthesis (logic only)
+        run: make synth
+
+      - name: Upload reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: reports
+          path: |
+            build/coverage/
+            build/synth/*.txt
+            build/sim/*/results.xml

@@ -1,0 +1,11 @@
+rtl/core/cf_pkg.sv
+rtl/core/cf_decoder.sv
+rtl/core/cf_imm_gen.sv
+rtl/core/cf_alu.sv
+rtl/core/cf_branch_unit.sv
+rtl/core/cf_regfile.sv
+rtl/core/cf_lsu.sv
+rtl/core/cf_core_sc.sv
+rtl/core/cf_core_pipe.sv
+rtl/soc/cf_mem.sv
+rtl/soc/cf_soc.sv
