@@ -11,7 +11,8 @@ help:
 	@echo "make test        full regression on both cores (directed, trap, random, ALU unit)"
 	@echo "make cpi         CPI per program from the last regression, both cores"
 	@echo "make dram        pipeline CPI split by cause at DRAM latency 10, 20 and 50"
-	@echo "make latency     random-latency memory, 100 seeds per program (10 for matmul)"
+	@echo "make latency     random-latency memory, 100 seeds per program (10 for matmul), four builds"
+	@echo "make sweep       benchmarks across cache and DRAM settings, writes benchmarks/results/"
 	@echo "make bench       memory benchmarks only, then the CPI report"
 	@echo "make quick       directed + trap tests only (about 10 s)"
 	@echo "make coverage    regression with code coverage, then coverage reports"
@@ -21,11 +22,14 @@ help:
 	@echo "make iss T=mem   run a program on the Python reference model only"
 	@echo "make clean       delete build/"
 
+LINT := verilator --lint-only -Wall --assert --top-module cf_soc
+CACHES := -GICACHE_BYTES=1024 -GDCACHE_BYTES=1024 -GSHARED_PORT=1
 lint:
-	verilator --lint-only -Wall --assert --top-module cf_soc -GPIPELINED=0 $(RTL) $(SVA)
-	verilator --lint-only -Wall --assert --top-module cf_soc -GPIPELINED=1 $(RTL) $(SVA)
-	verilator --lint-only -Wall --assert --top-module cf_soc -GPIPELINED=1 -GMEM_LATENCY=3 $(RTL) $(SVA)
-	verilator --lint-only -Wall --assert --top-module cf_soc -GPIPELINED=1 -GEXT_MEM=1 $(RTL) $(SVA)
+	$(LINT) -GPIPELINED=0 $(RTL) $(SVA)
+	$(LINT) -GPIPELINED=1 $(RTL) $(SVA)
+	$(LINT) -GPIPELINED=1 -GEXT_MEM=1 $(RTL) $(SVA)
+	$(LINT) -GPIPELINED=1 $(CACHES) -GMEM_LATENCY=3 $(RTL) $(SVA)
+	$(LINT) -GPIPELINED=1 $(CACHES) -GWRITE_BACK=1 -GEXT_MEM=1 $(RTL) $(SVA)
 
 programs:
 	$(MAKE) -s -C verification/programs
@@ -71,6 +75,9 @@ dram: programs
 latency: programs
 	cd verification/cocotb && CF_LATENCY_SEEDS=100 $(PYTEST) -q -k test_latency
 
+sweep: programs
+	python3 scripts/sweep.py
+
 mutation: programs
 	python3 scripts/mutation_smoke.py
 
@@ -80,4 +87,4 @@ iss: programs
 clean:
 	rm -rf build
 
-.PHONY: help lint programs test quick coverage bench waves synth mutation iss cpi dram latency clean
+.PHONY: help lint programs test quick coverage bench waves synth mutation iss cpi dram latency sweep clean

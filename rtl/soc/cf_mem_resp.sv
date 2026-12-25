@@ -1,9 +1,9 @@
 // -----------------------------------------------------------------------------
 // CoreForge: ready/valid front end for one cf_mem port
 //
-// Accepts one request at a time and answers LATENCY cycles later. LATENCY = 0
-// answers in the cycle the request is presented. The access itself happens on
-// acceptance; only the response is delayed.
+// One request at a time. The first word comes LATENCY cycles after acceptance
+// (0 = the same cycle), then one word per cycle. A write takes its words in the
+// cycles from acceptance on and answers once, LATENCY cycles after the last.
 // -----------------------------------------------------------------------------
 module cf_mem_resp #(
   parameter int LATENCY = 0
@@ -13,39 +13,49 @@ module cf_mem_resp #(
 
   input  logic        req_valid,
   output logic        req_ready,
+  input  logic [31:0] req_addr,
+  input  logic [2:0]  req_len,         // words - 1
+  input  logic        req_we,
   output logic        resp_valid,
-  output logic [31:0] resp_rdata,
 
-  input  logic [31:0] mem_rdata    // read combinationally from cf_mem
+  output logic [31:0] mem_addr,
+  output logic        mem_we
 );
 
-  logic accept;
-  assign accept = req_valid && req_ready;
+  localparam int TW = $clog2(LATENCY + 8) + 1;
 
-  if (LATENCY == 0) begin : g_comb
-    assign req_ready  = 1'b1;
-    assign resp_valid = accept;
-    assign resp_rdata = mem_rdata;
-    logic unused;
-    assign unused = &{1'b0, clk, rst};
-  end else begin : g_delay
-    localparam int CW = $clog2(LATENCY + 1);
-    logic [CW-1:0] left;           // cycles until the response, 0 = idle
-    logic [31:0]   rdata;
+  logic          active;               // accepted in an earlier cycle
+  logic [TW-1:0] t_q, t;               // cycles since acceptance
+  logic [31:0]   addr_q, addr;
+  logic [2:0]    len_q, len;
+  logic          we_q, we;
 
-    assign req_ready  = (left == 0);
-    assign resp_valid = (left == 1);
-    assign resp_rdata = rdata;
+  // The request itself in the first cycle, the saved copy after that.
+  assign t    = active ? t_q    : '0;
+  assign addr = active ? addr_q : req_addr;
+  assign len  = active ? len_q  : req_len;
+  assign we   = active ? we_q   : req_we;
 
-    always_ff @(posedge clk) begin
-      if (rst) begin
-        left <= '0;
-      end else if (accept) begin
-        left  <= CW'(LATENCY);
-        rdata <= mem_rdata;
-      end else if (left != 0) begin
-        left <= left - 1'b1;
-      end
+  logic          running;
+  logic [TW-1:0] t_last, word;
+  assign running = active || req_valid;
+  assign t_last  = TW'(LATENCY) + TW'(len);
+  assign word    = we ? t : t - TW'(LATENCY);
+
+  assign req_ready  = !active;
+  assign resp_valid = running && (we ? (t == t_last) : (t + 1'b1 > TW'(LATENCY)));
+  assign mem_addr   = addr + 32'({word, 2'b00});
+  assign mem_we     = running && we && (t <= TW'(len));
+
+  always_ff @(posedge clk) begin
+    if (rst) begin
+      active <= 1'b0;
+    end else begin
+      active <= running && (t != t_last);
+      t_q    <= t + 1'b1;
+      addr_q <= addr;
+      len_q  <= len;
+      we_q   <= we;
     end
   end
 

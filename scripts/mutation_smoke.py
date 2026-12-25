@@ -21,6 +21,8 @@ ROOT = Path(__file__).resolve().parents[1]
 
 DEFAULT = "test_directed or c_sort or test_trap or test_random"
 LATENCY = "test_latency"    # for bugs that only show when memory makes the core wait
+ICACHE = "test_icache_unit"
+DCACHE = "test_dcache_unit"
 
 # (name, file, old text, new text[, pytest filter])
 MUTANTS = [
@@ -116,6 +118,42 @@ MUTANTS = [
     ("mem_stall_double_counted", "rtl/core/cf_core_pipe.sv",
      "assign stall_load_use = stall && !flush && !halted && !mem_wait;",
      "assign stall_load_use = stall && !flush && !halted;", LATENCY),
+
+    # ---- instruction cache ----
+    ("ic_index_from_wrong_bits", "rtl/mem/cf_icache.sv",
+     ["assign {tag, idx, word} = req_addr[31:2];", "= {tag, idx, {(WW+2){1'b0}}};"],
+     ["assign {idx, tag, word} = req_addr[31:2];", "= {idx, tag, {(WW+2){1'b0}}};"], ICACHE),
+    ("ic_tag_drops_a_bit", "rtl/mem/cf_icache.sv",
+     "(tags[idx] == tag)", "(tags[idx][TW-1:1] == tag[TW-1:1])", ICACHE),
+    ("ic_valid_not_set", "rtl/mem/cf_icache.sv",
+     "          valid[idx] <= 1'b1;\n", "", ICACHE),
+    ("ic_wrong_word_in_line", "rtl/mem/cf_icache.sv",
+     "assign resp_rdata = data[{idx, word}];", "assign resp_rdata = data[{idx, ~word}];", ICACHE),
+    ("ic_refill_wrong_index", "rtl/mem/cf_icache.sv",
+     "data[{idx, beat}] <= mem_resp_rdata;", "data[{~idx, beat}] <= mem_resp_rdata;", ICACHE),
+    ("ic_valid_survives_reset", "rtl/mem/cf_icache.sv",
+     "      valid     <= '0;\n", "", ICACHE),
+
+    # ---- data cache ----
+    ("dc_store_hit_leaves_line_stale", "rtl/mem/cf_dcache.sv",
+     "if (resp_valid && req_we && hit) begin", "if (resp_valid && req_we && hit && !through) begin", DCACHE),
+    ("dc_wrong_byte_mask", "rtl/mem/cf_dcache.sv",
+     "if (req_be[b]) data", "if (req_be[3-b]) data", DCACHE),
+    ("dc_writeback_to_new_address", "rtl/mem/cf_dcache.sv",
+     "mem_req_addr = {tags[idx], idx,", "mem_req_addr = {tag, idx,", DCACHE),
+    ("dc_dirty_never_cleared", "rtl/mem/cf_dcache.sv",
+     "            dirty[idx] <= 1'b0;\n", "", DCACHE),
+    ("dc_dirty_never_set", "rtl/mem/cf_dcache.sv",
+     "        if (!through) dirty[idx] <= 1'b1;\n", "", DCACHE),
+
+    # ---- arbiter and address decode ----
+    ("arb_starves_fetch", "rtl/mem/cf_mem_arbiter.sv",
+     "? owner_d : d_req_valid;", "? owner_d : 1'b1;", LATENCY),
+    ("arb_swaps_waiting_request", "rtl/mem/cf_mem_arbiter.sv",
+     "assign sel_d = (busy || locked) ?", "assign sel_d = busy ?", LATENCY),
+    ("console_store_cached", "rtl/soc/cf_soc.sv",
+     "assign sel_ram     = (dmem_addr < MEM_BYTES);",
+     "assign sel_ram     = (dmem_addr < MEM_BYTES) || sel_console;", LATENCY),
 ]
 
 

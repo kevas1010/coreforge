@@ -4,8 +4,10 @@ Every core-level test runs twice, once per core:
     [sc]   single-cycle core (milestone 1)
     [pipe] five-stage pipelined core (milestone 2), zero-latency memory
 
-The pipeline runs again behind slower memory: test_rtl_latency (cf_mem_resp),
-test_latency (random Python model) and test_dram (fixed-latency Python model).
+The pipeline runs again with caches and slower memory (BUILDS below):
+test_rtl_latency (cf_mem_resp), test_latency (random Python model) and
+test_dram (fixed-latency Python model). test_icache_unit and test_dcache_unit
+test the caches on their own.
 
     pytest verification/cocotb -v                   # full regression
     pytest verification/cocotb -k "pipe"            # pipelined core only
@@ -24,6 +26,7 @@ JSON, cycle statistics, and dump.vcd when CF_WAVES=1.
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -57,11 +60,17 @@ RTL = [ROOT / p for p in (ROOT / "scripts" / "rtl_files.txt").read_text().split(
 SVA = [ROOT / "verification" / "sva" / "cf_core_sc_sva.sv",
        ROOT / "verification" / "sva" / "cf_core_pipe_sva.sv"]
 RTL_LATENCY = 3
+EXT = {"PIPELINED": 1, "EXT_MEM": 1}
+CACHES = {"PIPELINED": 1, "ICACHE_BYTES": 1024, "DCACHE_BYTES": 1024, "SHARED_PORT": 1}
 BUILDS = {  # cf_soc parameters
     "sc": {"PIPELINED": 0},
     "pipe": {"PIPELINED": 1},
     "pipe_lat": {"PIPELINED": 1, "MEM_LATENCY": RTL_LATENCY},
-    "pipe_ext": {"PIPELINED": 1, "EXT_MEM": 1},
+    "cached_lat": {**CACHES, "MEM_LATENCY": RTL_LATENCY},
+    "pipe_ext": EXT,
+    "icache_ext": {**EXT, "ICACHE_BYTES": 1024},
+    "cached_ext": {**CACHES, **EXT},
+    "wback_ext": {**CACHES, **EXT, "WRITE_BACK": 1},
 }
 
 
@@ -122,7 +131,7 @@ def run_program(core_runner, name: str, hex_path: Path, expect: str = "pass",
         "CF_MAX_CYCLES": str(max_cycles),
         "CF_COV_OUT": str(test_dir / "func_cov.json"),
         "CF_STATS_OUT": str(test_dir / "stats.json"),
-        "CF_PIPELINED": str(BUILDS[core]["PIPELINED"]),
+        "CF_SOC": json.dumps(BUILDS[core]),
         "CF_MEM": mem,
     }
     if console:
@@ -251,31 +260,35 @@ def test_random_misaligned(soc_runner, seed):
 
 
 # ---------------------------------------------------------------------------
-# The pipeline behind slower memory
+# The pipeline with slower memory, with and without caches
 # ---------------------------------------------------------------------------
 C_PROGRAMS = ["sort"] + BENCHMARKS
+EXT_BUILDS = ["pipe_ext", "icache_ext", "cached_ext", "wback_ext"]
 
 
+@pytest.mark.parametrize("build", ["pipe_lat", "cached_lat"])
 @pytest.mark.parametrize("name", DIRECTED + C_PROGRAMS)
-def test_rtl_latency(programs, name):
-    run_program(get_soc("pipe_lat"), name, programs / f"{name}.hex",
+def test_rtl_latency(programs, name, build):
+    run_program(get_soc(build), name, programs / f"{name}.hex",
                 max_cycles=1_000_000, mem=f"rtl:{RTL_LATENCY}")
 
 
 # matmul runs about 100,000 instructions per seed and has no memory pattern the
 # others lack, so it gets a tenth of the seeds.
+@pytest.mark.parametrize("build", EXT_BUILDS)
 @pytest.mark.parametrize("name", DIRECTED + C_PROGRAMS)
-def test_latency(programs, name):
+def test_latency(programs, name, build):
     seeds = max(1, LATENCY_SEEDS // 10) if name == "matmul" else LATENCY_SEEDS
-    run_program(get_soc("pipe_ext"), f"random_{name}", programs / f"{name}.hex",
+    run_program(get_soc(build), f"random_{name}", programs / f"{name}.hex",
                 max_cycles=2_000_000, mem=f"random:0:{seeds}")
 
 
+@pytest.mark.parametrize("build", EXT_BUILDS)
 @pytest.mark.parametrize("seed", range(20))
-def test_latency_random_program(seed):
+def test_latency_random_program(seed, build):
     hex_path = write_hex(BUILD / "random_programs" / f"lat_seed{seed}.hex",
                          generate(seed, RANDOM_LEN, misaligned=seed % 4 == 0))
-    run_program(get_soc("pipe_ext"), f"random_seed{seed}", hex_path, expect="any",
+    run_program(get_soc(build), f"random_seed{seed}", hex_path, expect="any",
                 mem=f"random:{seed * 1000}:{LATENCY_SEEDS}")
 
 
@@ -284,6 +297,44 @@ def test_latency_random_program(seed):
 def test_dram(programs, name, latency):
     run_program(get_soc("pipe_ext"), f"dram{latency}_{name}", programs / f"{name}.hex",
                 max_cycles=20_000_000, mem=f"dram:{latency}")
+
+
+# Both caches in front of DRAM with row buffers.
+@pytest.mark.parametrize("build", ["cached_ext", "wback_ext"])
+@pytest.mark.parametrize("name", C_PROGRAMS)
+def test_dram_rows(programs, name, build):
+    run_program(get_soc(build), f"rows_{name}", programs / f"{name}.hex", max_cycles=20_000_000, mem="rows")
+
+
+# ---------------------------------------------------------------------------
+# Cache unit tests
+# ---------------------------------------------------------------------------
+def run_cache_unit(module: str, size: int, line: int, write_back: int = 0):
+    params = {"BYTES": size, "LINE_BYTES": line}
+    if module == "dcache":
+        params["WRITE_BACK"] = write_back
+    name = f"{module}_{size}_{line}{'_wb' if write_back else ''}"
+    runner = _build(f"cf_{module}", [ROOT / f"rtl/mem/cf_{module}.sv"], BUILD / "verilator_cache" / name, params)
+    test_dir = SIM / "cache_unit" / name
+    test_dir.mkdir(parents=True, exist_ok=True)
+    _check_results(runner.test(
+        hdl_toplevel=f"cf_{module}", test_module=f"tb_{module}", test_dir=str(test_dir), waves=WAVES,
+        test_args=["+verilator+rand+reset+2", "+verilator+seed+1"],
+        extra_env={"CF_CACHE_BYTES": str(size), "CF_LINE_BYTES": str(line), "CF_WRITE_BACK": str(write_back)}))
+
+
+GEOMETRIES = [(1024, 16), (256, 8), (512, 32)]
+
+
+@pytest.mark.parametrize("size,line", GEOMETRIES)
+def test_icache_unit(size, line):
+    run_cache_unit("icache", size, line)
+
+
+@pytest.mark.parametrize("write_back", [0, 1])
+@pytest.mark.parametrize("size,line", GEOMETRIES)
+def test_dcache_unit(size, line, write_back):
+    run_cache_unit("dcache", size, line, write_back)
 
 
 # ---------------------------------------------------------------------------

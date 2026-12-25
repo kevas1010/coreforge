@@ -7,6 +7,9 @@ rtl/core/cf_regfile.sv
 rtl/core/cf_lsu.sv
 rtl/core/cf_core_sc.sv
 rtl/core/cf_core_pipe.sv
+rtl/mem/cf_icache.sv
+rtl/mem/cf_dcache.sv
+rtl/mem/cf_mem_arbiter.sv
 rtl/soc/cf_mem.sv
 rtl/soc/cf_mem_resp.sv
 rtl/soc/cf_soc.sv
