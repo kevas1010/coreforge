@@ -29,6 +29,7 @@ Checking only final results (a checksum at the end of a program) finds bugs late
 | `branch.S` | All six branches taken and not taken; signed vs unsigned boundary values; equal operands for BGE/BGEU; a backward loop that must run exactly 5 times |
 | `jump.S` | JAL link value; JAL with rd = x0; JALR target and link; JALR clears bit 0; negative JALR offset; JALR with rd == rs1 (link written after the target is computed); call/return |
 | `mem.S` | LB/LH/LW/LBU/LHU at every legal offset with sign and zero extension; SB and SH write only their lanes; SH ignores the upper bits of rs2; negative offsets; load to x0; store then load the same word |
+| `memwait.S` | Dependencies, load-use pairs, branches and ECALL behind a load or store that is still waiting (see Memory waits) |
 | `upper.S` | LUI including 0xfffff and 0; AUIPC relative to its own address; writes to x0 from four instruction classes; FENCE as a no-op |
 
 ### C program (`verification/programs/c/sort.c`)
@@ -181,6 +182,63 @@ The single-cycle invariants (PC aligned, halt sticky, trap implies halt, PC froz
 ### Performance counters
 
 The testbench counts cycles, retired instructions, retired loads and stores, load-use stalls (`stall_load_use`) and redirects (`flush_redirect`) for every run and writes them to `build/sim/<core>/<test>/stats.json`. `make cpi` tabulates them.
+
+## Memory waits
+
+### Memory benchmarks (`benchmarks/`)
+
+Each program prints a checksum and returns 0 only if it matches the value the same source gives when compiled for the host. They run on both cores in lock-step like every other program.
+
+| Program | Access pattern |
+|---|---|
+| `seq_sum.c` | 4 KB array read in order, twice |
+| `stride.c` | Every 64th byte of 16 KB, 8 passes |
+| `ptr_chase.c` | Shuffled linked list, 512 nodes over 8 KB, 4 laps |
+| `matmul.c` | 16 x 16 integer matrix multiply, with libgcc's `__mulsi3` |
+| `small_loop.c` | 8-instruction loop with no loads or stores |
+| `big_loop.c` | The same work unrolled to 4.5 KB of code, 6 passes |
+
+### Runs with slow memory
+
+| Test | Memory | What it is for |
+|---|---|---|
+| all `[pipe]` tests | `cf_mem_resp`, 0 cycles | Must show no fetch or data stalls, so cycle counts are the same as before the handshake |
+| `test_rtl_latency` | `cf_mem_resp`, 3 cycles | The RTL responder with a delay |
+| `test_latency` | `RandomMemory`, 0 to 8 cycles, ready dropped at random | The stall logic. 3 seeds per program by default, 100 with `make latency` |
+| `test_latency_random_program` | `RandomMemory` | 20 random programs, 5 of them with misaligned accesses |
+| `test_dram` | `FixedDram`, 20 cycles (`make cpi` runs 10, 20 and 50) | The CPI split |
+
+`memwait.S` holds the directed sequences for this: a consumer frozen in EX while its producer leaves WB, a load-use pair stuck behind a store, a branch resolved while MEM waits, and ECALL behind a waiting store.
+
+`RandomMemory` picks one of three profiles from the seed. With only uniformly slow memory, instructions are so far apart in the pipeline that they never depend on each other during a wait, and two mutants survived. One profile now answers fetches at once and delays only data, and another is mostly fast on both ports.
+
+On top of the lock-step comparison, these runs check that:
+
+- a waiting request never changes, and no port has two requests outstanding
+- every retired load or store sent exactly one RAM request with the right address, byte mask and data
+- the core sends at most one more fetch after it halts
+- the model's memory equals the reference model's at the end
+- the cycle formula in ARCHITECTURE.md holds (checked on every run that halts normally, whatever the memory)
+
+`test_dram_model.py` checks the Python model's own timing without a simulator.
+
+### Handshake assertions
+
+| Property | Rule |
+|---|---|
+| `a_ireq_stable`, `a_dreq_stable` | A request holds until it is accepted |
+| `a_ireq_one_outstanding`, `a_dreq_one_outstanding` | No new request while one is unanswered |
+| `a_store_once` | A store in MEM is accepted once |
+| `a_if_wait_holds_pc` | The PC holds while its fetch is unanswered |
+| `a_mem_wait_holds_pc` | The PC holds while MEM waits |
+| `a_mem_wait_no_commit` | Nothing retires, traps or writes a register after the first cycle of a MEM wait |
+| `a_no_new_fetch_after_stop` | After a halt or trap, the only fetch left is the one being dropped |
+
+`a_re_we_exclusive` is gone from the pipeline's list, because one `req_we` bit replaced the separate read and write enables.
+
+### Handshake mutants
+
+Ten `mem_*` mutants: the PC moves during an IF wait, a stale fetch is accepted after a redirect, a killed request changes address, fetch continues after a halt, MEM/WB is not bubbled during a wait, a load or store retires on acceptance instead of on the response, a store is sent twice, a frozen EX loses its forwarded value (rs1 and rs2), and a load-use stall is counted on every frozen cycle.
 
 ### Still missing for the pipeline
 

@@ -8,4 +8,5 @@ rtl/core/cf_lsu.sv
 rtl/core/cf_core_sc.sv
 rtl/core/cf_core_pipe.sv
 rtl/soc/cf_mem.sv
+rtl/soc/cf_mem_resp.sv
 rtl/soc/cf_soc.sv

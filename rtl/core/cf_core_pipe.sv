@@ -1,11 +1,11 @@
 // -----------------------------------------------------------------------------
 // CoreForge: five-stage pipelined RV32I core (milestone 2)
 //
-//   IF  : fetch at pc (combinational instruction memory)
+//   IF  : fetch at pc over a ready/valid port
 //   ID  : decode, immediate, register read (with WB -> ID bypass)
 //   EX  : forwarding muxes, ALU, branch compare, branch/jump resolution,
 //         trap detection
-//   MEM : data memory access (combinational read, store on the clock edge)
+//   MEM : data memory access over a ready/valid port
 //   WB  : register write-back, retirement trace, halt
 //
 // Hazards:
@@ -22,8 +22,18 @@
 // instruction). Older instructions in MEM and WB finish normally, which makes
 // traps precise.
 //
-// The port list matches cf_core_sc, plus ret_trap, so the same SoC and
-// testbench drive both cores.
+// Memory ports: a request is accepted when req_valid && req_ready, and holds
+// still until then. The response comes in the same cycle or any later one.
+// Each port has at most one request outstanding, and stores get a response too.
+//
+//   * IF waiting: if_id takes bubbles, the rest of the pipe keeps moving.
+//   * MEM waiting: everything above WB freezes, WB takes bubbles. A fetch that
+//     completes meanwhile waits in a one-entry buffer (ibuf).
+//   * Redirect or halt with a fetch unfinished: that fetch runs to completion
+//     and its response is dropped (if_kill). Only then is the target fetched.
+//
+// The ret_* and status ports match cf_core_sc, so the same testbench drives
+// both cores.
 // -----------------------------------------------------------------------------
 module cf_core_pipe
   import cf_pkg::*;
@@ -33,15 +43,20 @@ module cf_core_pipe
   input  logic        clk,
   input  logic        rst,
 
-  output logic [31:0] imem_addr,
-  input  logic [31:0] imem_rdata,
+  output logic        imem_req_valid,
+  input  logic        imem_req_ready,
+  output logic [31:0] imem_req_addr,
+  input  logic        imem_resp_valid,
+  input  logic [31:0] imem_resp_rdata,
 
-  output logic [31:0] dmem_addr,
-  output logic        dmem_re,
-  output logic        dmem_we,
-  output logic [3:0]  dmem_be,
-  output logic [31:0] dmem_wdata,
-  input  logic [31:0] dmem_rdata,
+  output logic        dmem_req_valid,
+  input  logic        dmem_req_ready,
+  output logic [31:0] dmem_req_addr,
+  output logic        dmem_req_we,
+  output logic [3:0]  dmem_req_be,
+  output logic [31:0] dmem_req_wdata,
+  input  logic        dmem_resp_valid,
+  input  logic [31:0] dmem_resp_rdata,
 
   output logic        halted,
   output logic        trapped,
@@ -60,8 +75,11 @@ module cf_core_pipe
   output logic [31:0] ret_mem_wdata,
 
   // performance / debug
+  output logic [31:0] dbg_pc,
   output logic        stall_load_use,
-  output logic        flush_redirect
+  output logic        flush_redirect,
+  output logic        stall_fetch,
+  output logic        stall_data
 );
 
   // ===========================================================================
@@ -69,6 +87,7 @@ module cf_core_pipe
   // ===========================================================================
   typedef struct packed {
     logic        valid;
+    logic        fetch_bubble; // empty because the fetch had not returned
     logic [31:0] pc;
     logic [31:0] instr;
   } if_id_t;
@@ -143,11 +162,53 @@ module cf_core_pipe
 
   // Hazard control, computed below
   logic stall, flush;
+  logic mem_wait;              // MEM is waiting for its response: freeze
 
   // ===========================================================================
   // IF
   // ===========================================================================
-  assign imem_addr = pc;
+  logic        if_sent;        // fetch accepted, response still to come
+  logic        if_kill;        // drop the response of the fetch in progress
+  logic [31:0] if_kill_addr;
+  logic        ibuf_valid;     // fetched instruction that ID could not take yet
+  logic [31:0] ibuf_instr;
+
+  assign dbg_pc         = pc;
+  assign imem_req_valid = !rst && !if_sent && !ibuf_valid && (if_kill || !fetch_stop);
+  assign imem_req_addr  = if_kill ? if_kill_addr : pc;
+
+  logic        if_ready, if_take, if_flush, if_unfinished;
+  logic [31:0] if_instr;
+  assign if_ready      = ibuf_valid || (imem_resp_valid && !if_kill);
+  assign if_instr      = ibuf_valid ? ibuf_instr : imem_resp_rdata;
+  assign if_flush      = flush && !mem_wait;
+  assign if_take       = if_ready && !flush && !stall && !mem_wait;
+  assign if_unfinished = (imem_req_valid || if_sent) && !imem_resp_valid;
+
+  always_ff @(posedge clk) begin
+    if (rst) begin
+      if_sent    <= 1'b0;
+      if_kill    <= 1'b0;
+      ibuf_valid <= 1'b0;
+    end else begin
+      if (imem_resp_valid)                       if_sent <= 1'b0;
+      else if (imem_req_valid && imem_req_ready) if_sent <= 1'b1;
+
+      if (if_flush && if_unfinished) begin
+        if_kill      <= 1'b1;
+        if_kill_addr <= imem_req_addr;
+      end else if (imem_resp_valid) begin
+        if_kill <= 1'b0;
+      end
+
+      if (if_flush || if_take) begin
+        ibuf_valid <= 1'b0;
+      end else if (imem_resp_valid && !if_kill) begin
+        ibuf_valid <= 1'b1;
+        ibuf_instr <= imem_resp_rdata;
+      end
+    end
+  end
 
   // ===========================================================================
   // ID
@@ -314,7 +375,7 @@ module cf_core_pipe
     .funct3     (ex_mem.instr[14:12]),
     .addr       (ex_mem.alu_y),
     .store_data (ex_mem.store_data),
-    .mem_rdata  (dmem_rdata),
+    .mem_rdata  (dmem_resp_rdata),
     .byte_en    (mem_be),
     .mem_wdata  (mem_store_wdata),
     .load_data  (mem_load_data),
@@ -325,11 +386,20 @@ module cf_core_pipe
   logic mem_active;
   assign mem_active = ex_mem.valid && !ex_mem.trap && !halted && !rst;
 
-  assign dmem_addr  = ex_mem.alu_y;
-  assign dmem_re    = mem_active && ex_mem.mem_read;
-  assign dmem_we    = mem_active && ex_mem.mem_write;
-  assign dmem_be    = ex_mem.mem_write ? mem_be : 4'b0000;
-  assign dmem_wdata = mem_store_wdata;
+  logic mem_access, mem_sent;  // mem_sent: accepted, response still to come
+  assign mem_access = mem_active && (ex_mem.mem_read || ex_mem.mem_write);
+  assign mem_wait   = mem_access && !dmem_resp_valid;
+
+  always_ff @(posedge clk) begin
+    if (rst || dmem_resp_valid)                mem_sent <= 1'b0;
+    else if (dmem_req_valid && dmem_req_ready) mem_sent <= 1'b1;
+  end
+
+  assign dmem_req_valid = mem_access && !mem_sent;
+  assign dmem_req_addr  = ex_mem.alu_y;
+  assign dmem_req_we    = ex_mem.mem_write;
+  assign dmem_req_be    = ex_mem.mem_write ? mem_be : 4'b0000;
+  assign dmem_req_wdata = mem_store_wdata;
 
   logic [31:0] mem_result;
   always_comb begin
@@ -359,8 +429,13 @@ module cf_core_pipe
   // on the wrong path.
   assign flush = ex_redirect || ex_stop;
 
-  assign stall_load_use = stall && !flush && !halted;
-  assign flush_redirect = ex_redirect && !halted;
+  // Each lost cycle is reported once. A fetch bubble counts when it moves from
+  // ID to EX: one that a redirect or halt would have flushed anyway is not
+  // extra time.
+  assign stall_load_use = stall && !flush && !halted && !mem_wait;
+  assign flush_redirect = ex_redirect && !halted && !mem_wait;
+  assign stall_fetch    = if_id.fetch_bubble && !flush && !halted && !mem_wait;
+  assign stall_data     = mem_wait;
 
   // ===========================================================================
   // Sequential logic
@@ -370,14 +445,22 @@ module cf_core_pipe
       pc          <= RESET_PC;
       fetch_stop  <= 1'b0;
       if_id.valid <= 1'b0;
+      if_id.fetch_bubble <= 1'b0;
       id_ex.valid <= 1'b0;
       ex_mem.valid <= 1'b0;
       mem_wb.valid <= 1'b0;
       halted      <= 1'b0;
       trapped     <= 1'b0;
       trap_cause  <= 4'd0;
+    end else if (mem_wait) begin
+      // ---------------- frozen, WB drains ----------------
+      mem_wb.valid <= 1'b0;
+      // The producer in WB leaves now, so EX has to keep the forwarded value.
+      if (fwd_memwb_rs1) id_ex.rs1_val <= wb_value;
+      if (fwd_memwb_rs2) id_ex.rs2_val <= wb_value;
     end else if (!halted) begin
       // ---------------- PC and IF/ID ----------------
+      if (!stall || flush) if_id.fetch_bubble <= 1'b0;
       if (ex_redirect) begin
         pc          <= ex_target;
         if_id.valid <= 1'b0;
@@ -388,11 +471,14 @@ module cf_core_pipe
         // hold pc and if_id
       end else if (fetch_stop) begin
         if_id.valid <= 1'b0;
-      end else begin
+      end else if (if_ready) begin
         pc          <= pc + 32'd4;
         if_id.valid <= 1'b1;
         if_id.pc    <= pc;
-        if_id.instr <= imem_rdata;
+        if_id.instr <= if_instr;
+      end else begin
+        if_id.valid        <= 1'b0;
+        if_id.fetch_bubble <= 1'b1;
       end
 
       // ---------------- ID/EX ----------------

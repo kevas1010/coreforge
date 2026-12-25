@@ -9,8 +9,9 @@ the pipeline cycle count should be exactly
 
     cycles = instructions + 4 (pipeline fill) + load-use stalls + 2 x redirects
 
-and the "formula" column checks that for every benchmark. Once memory can
-stall the core, the stall counters join this formula.
+and the "formula" column checks that for every benchmark. The third table is
+the pipeline behind fixed-latency DRAM, where fetch and data stall cycles join
+the formula.
 """
 import json
 from pathlib import Path
@@ -71,6 +72,22 @@ if bench:
                      f"{pp['load_use_stalls']} | {pp['redirect_flushes']} | {sc['cycles']} | "
                      f"{pp['cycles']} | {pp['cycles']/n:.3f} | "
                      f"{pp['load_use_stalls']/n:.3f} | {2*pp['redirect_flushes']/n:.3f} | {check} |")
+
+dram = []  # (program, latency, stats)
+for f in (ROOT / "build" / "sim" / "pipe_ext").glob("dram*_*/stats.json"):
+    latency, name = f.parent.name.removeprefix("dram").split("_", 1)
+    dram.append((name, int(latency), json.loads(f.read_text())))
+if dram:
+    lines += ["", "Pipeline with fixed-latency DRAM and no cache. Each part is cycles per instruction, "
+              "and base is the instruction itself plus the pipeline fill.", "",
+              "| program | DRAM latency | cycles | CPI | base | load-use | redirects | fetch stalls | data stalls |",
+              "|---|---:|---:|---:|---:|---:|---:|---:|---:|"]
+    for name, latency, s in sorted(dram, key=lambda d: d[:2]):
+        parts = (s["retired"] + FILL, s["load_use_stalls"], 2 * s["redirect_flushes"],
+                 s["fetch_stall_cycles"], s["data_stall_cycles"])
+        assert sum(parts) == s["cycles"], f"{name} at latency {latency}: cycles not explained"
+        lines.append(f"| {name} | {latency} | {s['cycles']} | {s['cycles'] / s['retired']:.2f} | "
+                     + " | ".join(f"{p / s['retired']:.2f}" for p in parts) + " |")
 
 text = "\n".join(lines) + "\n"
 (ROOT / "build" / "cpi_report.md").write_text(text)

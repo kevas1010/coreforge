@@ -2,13 +2,18 @@
 
 Every core-level test runs twice, once per core:
     [sc]   single-cycle core (milestone 1)
-    [pipe] five-stage pipelined core (milestone 2)
+    [pipe] five-stage pipelined core (milestone 2), zero-latency memory
+
+The pipeline runs again behind slower memory: test_rtl_latency (cf_mem_resp),
+test_latency (random Python model) and test_dram (fixed-latency Python model).
 
     pytest verification/cocotb -v                   # full regression
     pytest verification/cocotb -k "pipe"            # pipelined core only
     pytest verification/cocotb -k "directed"        # just the directed tests
     pytest verification/cocotb -k "bench"           # just the memory benchmarks
     CF_RANDOM_SEEDS=500 pytest verification/cocotb -k random
+    CF_LATENCY_SEEDS=100 pytest verification/cocotb -k test_latency
+    CF_DRAM_LATENCIES=10,20,50 pytest verification/cocotb -k test_dram
     CF_NO_ASSERT=1 pytest verification/cocotb       # testbench checks only, SVA off
     CF_WAVES=1 pytest verification/cocotb -k "directed and mem and pipe"   # dump waves
 
@@ -41,6 +46,8 @@ NO_ASSERT = os.environ.get("CF_NO_ASSERT", "0") == "1"
 COVERAGE = os.environ.get("CF_CODE_COVERAGE", "0") == "1"
 RANDOM_SEEDS = int(os.environ.get("CF_RANDOM_SEEDS", "100"))
 RANDOM_LEN = int(os.environ.get("CF_RANDOM_LEN", "400"))
+LATENCY_SEEDS = int(os.environ.get("CF_LATENCY_SEEDS", "3"))
+DRAM_LATENCIES = [int(n) for n in os.environ.get("CF_DRAM_LATENCIES", "20").split(",")]
 
 # The simulator process imports the tb_*.py modules from this directory.
 os.environ["PYTHONPATH"] = os.pathsep.join(
@@ -49,7 +56,13 @@ os.environ["PYTHONPATH"] = os.pathsep.join(
 RTL = [ROOT / p for p in (ROOT / "scripts" / "rtl_files.txt").read_text().split()]
 SVA = [ROOT / "verification" / "sva" / "cf_core_sc_sva.sv",
        ROOT / "verification" / "sva" / "cf_core_pipe_sva.sv"]
-CORES = {"sc": 0, "pipe": 1}
+RTL_LATENCY = 3
+BUILDS = {  # cf_soc parameters
+    "sc": {"PIPELINED": 0},
+    "pipe": {"PIPELINED": 1},
+    "pipe_lat": {"PIPELINED": 1, "MEM_LATENCY": RTL_LATENCY},
+    "pipe_ext": {"PIPELINED": 1, "EXT_MEM": 1},
+}
 
 
 def _build(toplevel: str, sources, build_dir: Path, parameters=None):
@@ -74,13 +87,16 @@ def _build(toplevel: str, sources, build_dir: Path, parameters=None):
 _RUNNERS: dict = {}
 
 
-@pytest.fixture(scope="session", params=list(CORES))
+def get_soc(name: str):
+    if name not in _RUNNERS:
+        build_dir = BUILD / "verilator_soc" / f"{name}_{'waves' if WAVES else 'nowaves'}{'_noassert' if NO_ASSERT else ''}"
+        _RUNNERS[name] = (name, _build("cf_soc", RTL + SVA, build_dir, BUILDS[name]))
+    return _RUNNERS[name]
+
+
+@pytest.fixture(scope="session", params=["sc", "pipe"])
 def soc_runner(request):
-    core = request.param
-    if core not in _RUNNERS:
-        build_dir = BUILD / "verilator_soc" / f"{core}_{'waves' if WAVES else 'nowaves'}{'_noassert' if NO_ASSERT else ''}"
-        _RUNNERS[core] = (core, _build("cf_soc", RTL + SVA, build_dir, {"PIPELINED": CORES[core]}))
-    return _RUNNERS[core]
+    return get_soc(request.param)
 
 
 @pytest.fixture(scope="session")
@@ -96,7 +112,7 @@ def write_hex(path: Path, words) -> Path:
 
 
 def run_program(core_runner, name: str, hex_path: Path, expect: str = "pass",
-                console: str | None = None, max_cycles: int = 200000):
+                console: str | None = None, max_cycles: int = 200000, mem: str = "rtl:0"):
     core, runner = core_runner
     test_dir = SIM / core / name
     test_dir.mkdir(parents=True, exist_ok=True)
@@ -106,6 +122,8 @@ def run_program(core_runner, name: str, hex_path: Path, expect: str = "pass",
         "CF_MAX_CYCLES": str(max_cycles),
         "CF_COV_OUT": str(test_dir / "func_cov.json"),
         "CF_STATS_OUT": str(test_dir / "stats.json"),
+        "CF_PIPELINED": str(BUILDS[core]["PIPELINED"]),
+        "CF_MEM": mem,
     }
     if console:
         env["CF_CONSOLE"] = console
@@ -134,7 +152,7 @@ def _check_results(results_xml):
 # ---------------------------------------------------------------------------
 # Directed programs (assembled by GCC from verification/programs/)
 # ---------------------------------------------------------------------------
-DIRECTED = ["alu", "branch", "jump", "mem", "upper", "hazards"]
+DIRECTED = ["alu", "branch", "jump", "mem", "upper", "hazards", "memwait"]
 
 
 @pytest.mark.parametrize("name", DIRECTED)
@@ -230,6 +248,42 @@ def test_random_misaligned(soc_runner, seed):
     words = generate(10_000 + seed, RANDOM_LEN, misaligned=True)
     hex_path = write_hex(BUILD / "random_programs" / f"mis_seed{seed}.hex", words)
     run_program(soc_runner, f"random_misaligned_seed{seed}", hex_path, expect="any")
+
+
+# ---------------------------------------------------------------------------
+# The pipeline behind slower memory
+# ---------------------------------------------------------------------------
+C_PROGRAMS = ["sort"] + BENCHMARKS
+
+
+@pytest.mark.parametrize("name", DIRECTED + C_PROGRAMS)
+def test_rtl_latency(programs, name):
+    run_program(get_soc("pipe_lat"), name, programs / f"{name}.hex",
+                max_cycles=1_000_000, mem=f"rtl:{RTL_LATENCY}")
+
+
+# matmul runs about 100,000 instructions per seed and has no memory pattern the
+# others lack, so it gets a tenth of the seeds.
+@pytest.mark.parametrize("name", DIRECTED + C_PROGRAMS)
+def test_latency(programs, name):
+    seeds = max(1, LATENCY_SEEDS // 10) if name == "matmul" else LATENCY_SEEDS
+    run_program(get_soc("pipe_ext"), f"random_{name}", programs / f"{name}.hex",
+                max_cycles=2_000_000, mem=f"random:0:{seeds}")
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_latency_random_program(seed):
+    hex_path = write_hex(BUILD / "random_programs" / f"lat_seed{seed}.hex",
+                         generate(seed, RANDOM_LEN, misaligned=seed % 4 == 0))
+    run_program(get_soc("pipe_ext"), f"random_seed{seed}", hex_path, expect="any",
+                mem=f"random:{seed * 1000}:{LATENCY_SEEDS}")
+
+
+@pytest.mark.parametrize("latency", DRAM_LATENCIES)
+@pytest.mark.parametrize("name", DIRECTED + C_PROGRAMS)
+def test_dram(programs, name, latency):
+    run_program(get_soc("pipe_ext"), f"dram{latency}_{name}", programs / f"{name}.hex",
+                max_cycles=20_000_000, mem=f"dram:{latency}")
 
 
 # ---------------------------------------------------------------------------

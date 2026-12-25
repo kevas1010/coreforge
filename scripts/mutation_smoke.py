@@ -19,6 +19,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 
+DEFAULT = "test_directed or c_sort or test_trap or test_random"
+LATENCY = "test_latency"    # for bugs that only show when memory makes the core wait
+
+# (name, file, old text, new text[, pytest filter])
 MUTANTS = [
     ("sra_as_srl", "rtl/core/cf_alu.sv",
      "ALU_SRA:  y = $unsigned($signed(a) >>> shamt);", "ALU_SRA:  y = a >> shamt;"),
@@ -86,12 +90,38 @@ MUTANTS = [
       "assign mem_active = ex_mem.valid && !halted && !rst;"]),
     ("pipe_branch_target_wrong_pc", "rtl/core/cf_core_pipe.sv",
      "(id_ex.pc + id_ex.imm)", "(if_id.pc + id_ex.imm)"),
+
+    # ---- waiting for memory ----
+    ("mem_pc_moves_in_if_wait", "rtl/core/cf_core_pipe.sv",
+     "        if_id.valid        <= 1'b0;\n",
+     "        if_id.valid        <= 1'b0;\n        pc <= pc + 32'd4;\n", LATENCY),
+    ("mem_stale_fetch_accepted", "rtl/core/cf_core_pipe.sv",
+     "ibuf_valid || (imem_resp_valid && !if_kill);", "ibuf_valid || imem_resp_valid;", LATENCY),
+    ("mem_kill_drops_request_addr", "rtl/core/cf_core_pipe.sv",
+     "assign imem_req_addr  = if_kill ? if_kill_addr : pc;", "assign imem_req_addr  = pc;", LATENCY),
+    ("mem_fetch_after_stop", "rtl/core/cf_core_pipe.sv",
+     " && (if_kill || !fetch_stop);", ";", LATENCY),
+    ("mem_wb_not_bubbled", "rtl/core/cf_core_pipe.sv",
+     "      mem_wb.valid <= 1'b0;\n      // The producer", "      // The producer", LATENCY),
+    ("mem_retire_on_accept", "rtl/core/cf_core_pipe.sv",
+     "assign mem_wait   = mem_access && !dmem_resp_valid;",
+     "assign mem_wait   = dmem_req_valid && !dmem_req_ready;", LATENCY),
+    ("mem_store_sent_twice", "rtl/core/cf_core_pipe.sv",
+     "else if (dmem_req_valid && dmem_req_ready) mem_sent <= 1'b1;",
+     "else if (dmem_req_valid && dmem_req_ready) mem_sent <= !dmem_req_we;", LATENCY),
+    ("mem_frozen_ex_loses_fwd_rs1", "rtl/core/cf_core_pipe.sv",
+     "      if (fwd_memwb_rs1) id_ex.rs1_val <= wb_value;\n", "", LATENCY),
+    ("mem_frozen_ex_loses_fwd_rs2", "rtl/core/cf_core_pipe.sv",
+     "      if (fwd_memwb_rs2) id_ex.rs2_val <= wb_value;\n", "", LATENCY),
+    ("mem_stall_double_counted", "rtl/core/cf_core_pipe.sv",
+     "assign stall_load_use = stall && !flush && !halted && !mem_wait;",
+     "assign stall_load_use = stall && !flush && !halted;", LATENCY),
 ]
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("-k", default="directed or c_sort or trap or random")
+    ap.add_argument("-k", help="pytest filter to use for every mutant")
     ap.add_argument("--only", help="run a single mutant by name")
     args = ap.parse_args()
 
@@ -102,7 +132,7 @@ def main() -> int:
         print(f"[restore] {bak.with_suffix('')} restored from an interrupted run")
 
     survived = []
-    for name, rel, old, new in MUTANTS:
+    for name, rel, old, new, *tests in MUTANTS:
         if args.only and name != args.only:
             continue
         path = ROOT / rel
@@ -123,7 +153,8 @@ def main() -> int:
             subprocess.run(["rm", "-rf", str(ROOT / "build" / "verilator_soc")], check=True)
             res = subprocess.run(
                 [sys.executable, "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider",
-                 str(ROOT / "verification" / "cocotb" / "test_core.py"), "-k", args.k],
+                 str(ROOT / "verification" / "cocotb" / "test_core.py"), "-k",
+                 args.k or (tests[0] if tests else DEFAULT)],
                 capture_output=True, text=True,
                 env={**os.environ, "CF_RANDOM_SEEDS": "5"})
             caught = res.returncode != 0

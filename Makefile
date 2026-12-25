@@ -9,7 +9,9 @@ help:
 	@echo "make lint        Verilator lint (-Wall) of the RTL and assertions"
 	@echo "make programs    assemble/compile the directed test programs"
 	@echo "make test        full regression on both cores (directed, trap, random, ALU unit)"
-	@echo "make cpi         cycles, CPI, stalls and flushes per program on both cores"
+	@echo "make cpi         CPI per program from the last regression, both cores"
+	@echo "make dram        pipeline CPI split by cause at DRAM latency 10, 20 and 50"
+	@echo "make latency     random-latency memory, 100 seeds per program (10 for matmul)"
 	@echo "make bench       memory benchmarks only, then the CPI report"
 	@echo "make quick       directed + trap tests only (about 10 s)"
 	@echo "make coverage    regression with code coverage, then coverage reports"
@@ -22,6 +24,8 @@ help:
 lint:
 	verilator --lint-only -Wall --assert --top-module cf_soc -GPIPELINED=0 $(RTL) $(SVA)
 	verilator --lint-only -Wall --assert --top-module cf_soc -GPIPELINED=1 $(RTL) $(SVA)
+	verilator --lint-only -Wall --assert --top-module cf_soc -GPIPELINED=1 -GMEM_LATENCY=3 $(RTL) $(SVA)
+	verilator --lint-only -Wall --assert --top-module cf_soc -GPIPELINED=1 -GEXT_MEM=1 $(RTL) $(SVA)
 
 programs:
 	$(MAKE) -s -C verification/programs
@@ -60,6 +64,13 @@ synth:
 cpi:
 	python3 scripts/cpi_report.py
 
+dram: programs
+	cd verification/cocotb && CF_DRAM_LATENCIES=10,20,50 $(PYTEST) -q -k test_dram
+	python3 scripts/cpi_report.py
+
+latency: programs
+	cd verification/cocotb && CF_LATENCY_SEEDS=100 $(PYTEST) -q -k test_latency
+
 mutation: programs
 	python3 scripts/mutation_smoke.py
 
@@ -69,4 +80,4 @@ iss: programs
 clean:
 	rm -rf build
 
-.PHONY: help lint programs test quick coverage bench waves synth mutation iss cpi clean
+.PHONY: help lint programs test quick coverage bench waves synth mutation iss cpi dram latency clean
