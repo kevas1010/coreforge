@@ -452,7 +452,7 @@ module cf_core_pipe
       fetch_stop  <= 1'b0;
       if_id.valid <= 1'b0;
       id_ex.valid <= 1'b0;
-        ex_mem.valid <= 1'b0;
+      ex_mem.valid <= 1'b0;
       mem_wb.valid <= 1'b0;
       halted      <= 1'b0;
       trapped     <= 1'b0;
