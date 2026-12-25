@@ -59,7 +59,9 @@ module cf_core_sc
 
   // performance / debug (always 0 here; the pipelined core drives them)
   output logic        stall_load_use,
-  output logic        flush_redirect
+  output logic        flush_redirect,
+  output logic        stall_fetch,
+  output logic        stall_mem
 );
 
   // ---------------------------------------------------------------------------
@@ -257,6 +259,8 @@ module cf_core_sc
   assign ret_trap      = !rst && !halted && trap_now;
   assign stall_load_use = 1'b0;
   assign flush_redirect = 1'b0;
+  assign stall_fetch    = 1'b0;
+  assign stall_mem      = 1'b0;
   assign ret_pc        = pc;
   assign ret_insn      = instr;
   assign ret_rd        = writes_rd ? rd_addr  : 5'd0;

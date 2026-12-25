@@ -19,6 +19,9 @@ module cf_core_pipe_sva (
   input logic        ex_stop,
   input logic        rf_we,
   input logic        mem_wait,
+  input logic        stall_load_use,
+  input logic        stall_fetch,
+  input logic        stall_mem,
   input logic        imem_req_valid,
   input logic        imem_req_ready,
   input logic [31:0] imem_addr,
@@ -131,11 +134,16 @@ module cf_core_pipe_sva (
   a_wait_holds_pc: assert property (disable iff (rst)
     (mem_wait && !halted) |=> $stable(pc));
 
+  // ---- stall counters ----
+  // A lost cycle has one cause, so at most one stall counter counts it.
+  a_one_stall_cause: assert property (disable iff (rst)
+    $onehot0({stall_load_use, stall_fetch, stall_mem}));
+
 endmodule
 
 bind cf_core_pipe cf_core_pipe_sva u_sva (
   .clk, .rst, .pc, .halted, .trapped, .fetch_stop, .stall, .flush, .ex_stop,
-  .rf_we, .mem_wait,
+  .rf_we, .mem_wait, .stall_load_use, .stall_fetch, .stall_mem,
   .imem_req_valid, .imem_req_ready, .imem_addr, .imem_resp_valid, .imem_resp_ready,
   .dmem_req_valid, .dmem_req_ready, .dmem_addr, .dmem_we, .dmem_be, .dmem_wdata,
   .dmem_resp_valid, .dmem_resp_ready,
