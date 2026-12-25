@@ -52,7 +52,7 @@ CPI split into 1 per instruction plus cycles per instruction lost to each cause.
 What the numbers say:
 
 - Without caches, fetch dominates. Every instruction waits about one DRAM latency to be fetched, so CPI is close to L + 1 plus whatever data stalls add. big_loop, with almost no branches or data accesses, is 11.0, 21.1 and 51.2 at L = 10, 20 and 50.
-- small_loop loses about 2.4 more fetch cycles per instruction than big_loop at L = 20. At each loop branch the fetch already in flight for the fall-through path has to finish and be thrown away before the target can be fetched. That is the cost of discarding instead of cancelling.
+- small_loop loses about 2.3 more fetch cycles per instruction than big_loop at L = 20. At each loop branch the fetch already in flight for the fall-through path has to finish and be thrown away before the target can be fetched. That is the cost of discarding instead of cancelling.
 - Each data access costs close to twice the latency: seq_sum loses 9.47 cycles per instruction at L = 20 with 0.25 memory accesses per instruction, about 38 cycles each. With one channel, a load usually arrives while the next fetch is already being served, and waits for it.
 - The access pattern still makes no difference: seq_sum, stride and ptr_chase all land near the same CPI, because without a cache every access costs the same. That changes with a cache.
 - Load-use stalls disappear behind slow memory. Fetch bubbles separate every instruction from the next, so an instruction never sits right behind the load it depends on.
