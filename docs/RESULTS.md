@@ -81,7 +81,7 @@ The full mutation run was interrupted after 20 mutants when the build environmen
 
 #### With assertions disabled (2026-12-24)
 
-`CF_NO_ASSERT=1` builds the simulation without the SystemVerilog assertions, so only the cocotb testbench can catch a bug. The first run this way caught 26 of 27. "Fetch keeps going after a halt or trap" survived because only the assertion `a_no_fetch_after_stop` was looking for it. The wrong-path instructions never execute, so the retirement trace is unchanged.
+`CF_NO_ASSERT=1` builds the simulation without the SystemVerilog assertions, so only the cocotb testbench can catch a bug. The first run this way caught 26 of 27. "Fetch keeps going after a halt or trap" survived because only the assertion `a_stop_fetch` was looking for it. The wrong-path instructions never execute, so the retirement trace is unchanged.
 
 The testbench now also checks the PC at halt: it may be at most 8 bytes past the last instruction, which is how far the pipeline has already fetched. With that check the testbench alone catches 27 of 27:
 
