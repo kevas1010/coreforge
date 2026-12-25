@@ -106,12 +106,21 @@ MUTANTS = [
      "      if (adv) begin\n        if (ex_redirect) begin", "      if (1'b1) begin\n        if (ex_redirect) begin"),
     ("mem_load_done_before_response", "rtl/core/cf_core_pipe.sv",
      "assign mem_done = mem_needs && d_taken;", "assign mem_done = mem_needs && (d_taken || d_accept);"),
+
+    # ---- stall counters (caught by the cycle formula check) ----
+    ("cnt_fetch_bubble_counted_after_flush", "rtl/core/cf_core_pipe.sv",
+     "assign stall_fetch = adv && !flush && !stall", "assign stall_fetch = adv && !stall"),
+    ("cnt_data_stall_misses_first_cycle", "rtl/core/cf_core_pipe.sv",
+     "assign stall_mem   = mem_wait && !halted;", "assign stall_mem   = mem_wait && !halted && d_pending;"),
+    ("cnt_load_use_counted_while_frozen", "rtl/core/cf_core_pipe.sv",
+     "assign stall_load_use = stall && !flush && !halted && adv;",
+     "assign stall_load_use = stall && !flush && !halted;"),
 ]
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("-k", default="directed or c_sort or trap or random or latency_program or latency_fixed3")
+    ap.add_argument("-k", default="directed or c_sort or trap or random or latency_program or latency_fixed3 or dram_program")
     ap.add_argument("--only", help="run only these mutants (comma-separated names)")
     args = ap.parse_args()
 
