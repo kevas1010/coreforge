@@ -7,6 +7,7 @@ Every core-level test runs twice, once per core:
     pytest verification/cocotb -v                   # full regression
     pytest verification/cocotb -k "pipe"            # pipelined core only
     pytest verification/cocotb -k "directed"        # just the directed tests
+    pytest verification/cocotb -k "bench"           # just the memory benchmarks
     CF_RANDOM_SEEDS=500 pytest verification/cocotb -k random
     CF_NO_ASSERT=1 pytest verification/cocotb       # testbench checks only, SVA off
     CF_WAVES=1 pytest verification/cocotb -k "directed and mem and pipe"   # dump waves
@@ -143,6 +144,20 @@ def test_directed(soc_runner, programs, name):
 
 def test_c_sort(soc_runner, programs):
     run_program(soc_runner, "c_sort", programs / "sort.hex", console="sort ok, checksum=0x")
+
+
+# ---------------------------------------------------------------------------
+# Memory benchmarks (benchmarks/*.c). Each checks its own result and prints
+# "<name> ok" on the console. They are longer than the directed tests, so
+# they get a bigger cycle budget. `make bench` runs only these.
+# ---------------------------------------------------------------------------
+BENCHMARKS = ["seq_sum", "stride", "ptr_chase", "matmul", "small_loop", "big_loop"]
+
+
+@pytest.mark.parametrize("name", BENCHMARKS)
+def test_bench(soc_runner, programs, name):
+    run_program(soc_runner, f"bench_{name}", programs / f"{name}.hex",
+                console=f"{name} ok, checksum=0x", max_cycles=500_000)
 
 
 # ---------------------------------------------------------------------------

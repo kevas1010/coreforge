@@ -15,7 +15,7 @@ test_core.py sets for each program:
   CF_MAX_CYCLES   cycle budget (default 200000)
   CF_COV_OUT      optional path for this run's functional coverage JSON
   CF_CONSOLE      optional expected console text (substring match)
-  CF_STATS_OUT    optional path for cycle/instruction/stall counts (JSON)
+  CF_STATS_OUT    optional path for cycle/instruction/stall/load/store counts (JSON)
 """
 
 from __future__ import annotations
@@ -70,6 +70,8 @@ async def lockstep(dut):
     last_pc = 0  # PC of the newest instruction that retired or trapped
     stalls = 0
     flushes = 0
+    loads = 0
+    stores = 0  # includes console stores
     for cycle in range(max_cycles):
         # Sample mid-cycle, once all combinational logic has settled
         # (ReadOnly), before the rising edge that commits the instruction.
@@ -98,6 +100,8 @@ async def lockstep(dut):
                         f"cycle {cycle} pc=0x{ref.pc:08x} insn=0x{ref.insn:08x} "
                         f"({ref.mnemonic}): {port} RTL=0x{got:x} REF=0x{want:x}")
             cov.sample(ref, regs_before)
+            loads += ref.mem_rmask != 0
+            stores += ref.mem_wmask != 0
             last_pc = ref.pc
             retired += 1
         elif int(dut.ret_trap.value):
@@ -171,7 +175,7 @@ async def lockstep(dut):
     # `cycles` counts clock cycles from reset release up to and including
     # the cycle in which the last instruction retired.
     stats = {"retired": retired, "cycles": cycles, "load_use_stalls": stalls,
-             "redirect_flushes": flushes}
+             "redirect_flushes": flushes, "loads": loads, "stores": stores}
     if os.environ.get("CF_STATS_OUT"):
         Path(os.environ["CF_STATS_OUT"]).write_text(json.dumps(stats))
     dut._log.info("retired %d instructions in %d cycles (CPI %.3f), %d load-use stalls, "
