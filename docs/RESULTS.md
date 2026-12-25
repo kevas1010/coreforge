@@ -2,6 +2,68 @@
 
 Every number here came from a command that was actually run, with the tool versions listed. If you rerun something and get a different number, replace the entry and note the date and machine. Anything not measured yet is in the "Not measured" section at the bottom, not here.
 
+## Ready/valid memory ports on the pipeline (2026-12-25)
+
+The pipeline's instruction and data ports now use a request/response handshake, so memory can take any number of cycles. Run on the GitHub Actions `ubuntu-24.04` runner with the same tool versions as the benchmark baseline below, not on my laptop yet.
+
+### Lint and regression
+
+`make lint`: no warnings, no errors, for both cores.
+
+`make coverage`: 415 passed, 0 failed. That is the 285 from before plus 130 runs of the pipeline with slow memory:
+
+| Group | Runs |
+|---|---:|
+| Directed programs and sort.c with random memory delays, 10 seeds each | 70 |
+| Random programs with random memory delays | 30 |
+| Trap programs with random memory delays | 17 |
+| Benchmarks with random memory delays | 6 |
+| Directed programs and sort.c with a fixed 3-cycle memory | 7 |
+
+### Zero latency changes nothing
+
+With memory answering in the same cycle, the `make cpi` output (every directed program, sort.c, the random-program totals and all six benchmarks) is identical to the run before the change, cycle for cycle. So the handshake only added the ability to wait.
+
+### How much the random delays slow things down
+
+One seed per benchmark, from `make cpi` after the regression. The delays are random, so these show the tests really made the core wait, not how fast any real memory would be.
+
+| Benchmark | Zero-latency cycles | Random-latency cycles | Slowdown |
+|---|---:|---:|---:|
+| seq_sum | 37,146 | 97,259 | 2.62x |
+| stride | 40,742 | 109,162 | 2.68x |
+| ptr_chase | 30,787 | 83,100 | 2.70x |
+| matmul | 147,749 | 375,925 | 2.54x |
+| small_loop | 41,247 | 105,735 | 2.56x |
+| big_loop | 24,981 | 68,276 | 2.73x |
+
+### Mutation check
+
+35 of 35 caught with assertions on, and 35 of 35 with assertions off (`CF_NO_ASSERT=1`). Both runs were in CI, started by the `mutation` label on the pull request.
+
+The eight new handshake mutants were all first caught by a slow-memory test (`test_latency_program`), never by a zero-latency one. That is expected: at zero latency the logic they break never runs.
+
+| Handshake mutant | First caught by |
+|---|---|
+| PC moves while a fetch is outstanding | latency alu |
+| stale fetch used after a redirect | latency branch |
+| fetch ignores req_ready | latency alu |
+| MEM/WB not bubbled while MEM waits | latency mem |
+| EX/MEM not frozen while MEM waits | latency mem |
+| frozen EX keeps a stale operand | latency sort |
+| IF/ID keeps moving while MEM waits | latency mem |
+| load leaves MEM before its response | latency mem |
+
+### Synthesis (`make synth`, pipeline core only)
+
+| | Before | After |
+|---|---:|---:|
+| Generic cells | 8,503 | 9,146 |
+| iCE40 SB_LUT4 | 3,285 | 3,565 |
+| iCE40 flip-flops (all SB_DFF* types) | 1,720 | 1,759 |
+
+The extra logic is the fetch state machine, its address register and the freeze muxes on every pipeline register.
+
 ## Memory benchmarks: baseline before the memory system (2026-12-25)
 
 Six C programs in `benchmarks/` that each stress memory in a known way. This run sets the baseline: memory still answers in zero cycles, so every cycle the pipeline loses here is a load-use stall or a branch redirect. Once memory has latency, the same programs show what memory costs.
