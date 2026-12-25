@@ -47,6 +47,8 @@ Last updated: 2026-12-25. States used below:
 | Pipeline mutants (14) | done | all caught, also with assertions disabled |
 | CPI measurement and report (`make cpi`) | done | 1.162 overall |
 | Memory benchmarks and zero-latency baseline (`benchmarks/`, `make bench`) | done | first step of the memory system; numbers in RESULTS.md, measured in CI |
+| Ready/valid memory ports on the pipeline, with IF wait and MEM freeze | done | zero-latency cycle counts unchanged; passes with random and fixed latency |
+| Handshake assertions and mutants (8) | done | all caught, also with assertions disabled |
 | Pipeline synthesis (generic, iCE40) | done | no place and route |
 | Pipeline-specific functional coverage bins (forwarding paths, stalls, flushes) | todo | counted, not yet bins |
 | Random programs with backward branches (loops) | todo | |
