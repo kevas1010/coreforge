@@ -30,6 +30,9 @@ jobs:
       - name: Regression with coverage
         run: make coverage
 
+      - name: CPI report
+        run: make cpi
+
       - name: Synthesis (logic only)
         run: make synth
 
@@ -41,4 +44,5 @@ jobs:
           path: |
             build/coverage/
             build/synth/*.txt
+            build/cpi_report.md
             build/sim/*/results.xml

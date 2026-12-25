@@ -10,9 +10,10 @@ help:
 	@echo "make programs    assemble/compile the directed test programs"
 	@echo "make test        full regression on both cores (directed, trap, random, ALU unit)"
 	@echo "make cpi         cycles, CPI, stalls and flushes per program on both cores"
+	@echo "make bench       memory benchmarks only, then the CPI report"
 	@echo "make quick       directed + trap tests only (about 10 s)"
 	@echo "make coverage    regression with code coverage, then coverage reports"
-	@echo "make waves T=mem CORE=pipe   one directed test with a VCD dump (CORE=sc or pipe)"
+	@echo "make waves T=mem CORE=pipe   one directed test or benchmark with a VCD dump (CORE=sc or pipe)"
 	@echo "make synth       Yosys logic synthesis of both cores (generic + iCE40)"
 	@echo "make mutation    inject known bugs and check the tests catch them"
 	@echo "make iss T=mem   run a program on the Python reference model only"
@@ -36,11 +37,17 @@ coverage: programs
 	cd verification/cocotb && CF_CODE_COVERAGE=1 $(PYTEST) -q
 	python3 scripts/coverage_report.py
 
+bench: programs
+	cd verification/cocotb && $(PYTEST) -q -k bench
+	python3 scripts/cpi_report.py
+
 T ?= mem
 CORE ?= pipe
+BENCHMARKS := $(basename $(notdir $(wildcard benchmarks/*.c)))
+WAVE_DIR = build/sim/$(CORE)/$(if $(filter $(T),$(BENCHMARKS)),bench,directed)_$(T)
 waves: programs
-	cd verification/cocotb && CF_WAVES=1 $(PYTEST) -q -k "directed and $(T) and $(CORE)"
-	@echo "waveform: build/sim/$(CORE)/directed_$(T)/dump.vcd  (open with: gtkwave build/sim/$(CORE)/directed_$(T)/dump.vcd)"
+	cd verification/cocotb && CF_WAVES=1 $(PYTEST) -q -k "(directed or bench) and $(T) and $(CORE)"
+	@echo "waveform: $(WAVE_DIR)/dump.vcd  (open with: gtkwave $(WAVE_DIR)/dump.vcd)"
 
 synth:
 	mkdir -p build/synth
@@ -62,4 +69,4 @@ iss: programs
 clean:
 	rm -rf build
 
-.PHONY: help lint programs test quick coverage waves synth mutation iss cpi clean
+.PHONY: help lint programs test quick coverage bench waves synth mutation iss cpi clean

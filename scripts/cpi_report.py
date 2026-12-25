@@ -1,11 +1,28 @@
 #!/usr/bin/env python3
 """Print cycles, instructions, CPI, load-use stalls and redirect flushes for
 every program the last regression ran (reads build/sim/<core>/<test>/stats.json).
-Writes the same table to build/cpi_report.md."""
+Writes the same tables to build/cpi_report.md.
+
+The second table covers the memory benchmarks (benchmarks/*.c) and splits the
+pipeline's CPI into where the cycles went. With today's zero-latency memory
+the pipeline cycle count should be exactly
+
+    cycles = instructions + 4 (pipeline fill) + load-use stalls + 2 x redirects
+
+and the "formula" column checks that for every benchmark. Once memory can
+stall the core, the stall counters join this formula.
+"""
 import json
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+FILL = 4  # cycles before the first instruction reaches WB
+
+
+def expected_pipe_cycles(s):
+    return s["retired"] + FILL + s["load_use_stalls"] + 2 * s["redirect_flushes"]
+
+
 rows = {}
 for f in sorted((ROOT / "build" / "sim").glob("*/*/stats.json")):
     core, test = f.parent.parent.name, f.parent.name
@@ -13,6 +30,7 @@ for f in sorted((ROOT / "build" / "sim").glob("*/*/stats.json")):
 
 lines = ["| program | instr | sc cycles | sc CPI | pipe cycles | pipe CPI | load-use stalls | redirects |",
          "|---|---:|---:|---:|---:|---:|---:|---:|"]
+bench = []
 tot = {"sc": [0, 0], "pipe": [0, 0]}
 for test in sorted(rows):
     if test.startswith("trap_") or test.startswith("random_misaligned"):
@@ -21,6 +39,9 @@ for test in sorted(rows):
     if "sc" not in r or "pipe" not in r:
         continue
     sc, pp = r["sc"], r["pipe"]
+    if test.startswith("bench_"):
+        bench.append((test[len("bench_"):], sc, pp))
+        continue
     for k, v in (("sc", sc), ("pipe", pp)):
         tot[k][0] += v["cycles"]
         tot[k][1] += v["retired"]
@@ -31,8 +52,24 @@ for test in sorted(rows):
                  f"{pp['redirect_flushes']} |")
 if tot["pipe"][1]:
     lines.append("")
-    lines.append(f"All non-trapping programs including random ({tot['pipe'][1]} instructions): "
+    lines.append(f"All non-trapping test programs including random, benchmarks not counted ({tot['pipe'][1]} instructions): "
                  f"sc CPI {tot['sc'][0]/tot['sc'][1]:.3f}, pipe CPI {tot['pipe'][0]/tot['pipe'][1]:.3f}")
+
+if bench:
+    lines += ["", "Memory benchmarks, pipeline CPI split into where the cycles went "
+              "(each column is cycles per instruction):", "",
+              "| benchmark | instr | loads | stores | mem ops / instr | sc cycles | pipe cycles | pipe CPI "
+              "| base | fill | load-use | redirects | formula |",
+              "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|"]
+    for name, sc, pp in bench:
+        n = pp["retired"]
+        loads, stores = pp.get("loads", 0), pp.get("stores", 0)
+        diff = pp["cycles"] - expected_pipe_cycles(pp)
+        check = "ok" if diff == 0 else f"off by {diff}"
+        lines.append(f"| {name} | {n} | {loads} | {stores} | {(loads + stores)/n:.3f} | {sc['cycles']} | "
+                     f"{pp['cycles']} | {pp['cycles']/n:.3f} | 1.000 | {FILL/n:.3f} | "
+                     f"{pp['load_use_stalls']/n:.3f} | {2*pp['redirect_flushes']/n:.3f} | {check} |")
+
 text = "\n".join(lines) + "\n"
 (ROOT / "build" / "cpi_report.md").write_text(text)
 print(text)
