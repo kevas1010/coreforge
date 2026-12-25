@@ -194,10 +194,10 @@ Each arrow between stages is a pipeline register (`if_id`, `id_ex`, `ex_mem`, `m
 
 | Stage | Work |
 |---|---|
-| IF | `imem_addr = pc`. The instruction is latched into `if_id` with its PC. |
+| IF | Fetch request at `pc` through the instruction port's handshake. When the instruction comes back it is latched into `if_id` with its PC. |
 | ID | Decoder and immediate generator (the same modules as milestone 1). Register file read, with a bypass from WB. Works out whether the instruction really reads rs1 and rs2 (`uses_rs1`, `uses_rs2`). |
 | EX | Forwarding muxes, ALU, branch comparator, branch/jump target, next PC, and every trap check. Redirects fetch on a taken branch or jump. |
-| MEM | Data memory access through the LSU. Loads finish here; stores write on the clock edge at the end of MEM. |
+| MEM | One data request per load or store through the LSU and the data port's handshake. The instruction leaves MEM when the response comes back. |
 | WB | Register file write, retirement trace (`ret_*`), and halt. |
 
 ### Data hazards
@@ -249,7 +249,7 @@ Every exception and the halt instructions go through one flush path in one stage
 
 #### Same memory model as milestone 1
 
-Fetch and the MEM stage both read the memory combinationally. This keeps the two cores directly comparable and let the whole testbench be reused unchanged. It is still not BRAM-friendly. The natural FPGA fix for a pipeline is synchronous memory: present the address one stage early (the PC for IF, the address at the end of EX for MEM) so the data arrives in the right stage. That is planned for the FPGA milestone.
+When the pipeline was first built, fetch and the MEM stage both read the memory combinationally. This kept the two cores directly comparable and let the whole testbench be reused unchanged. The ready/valid ports below replaced that for the pipeline; at zero latency they give exactly the same cycle counts. The memory is still not BRAM-friendly. The natural FPGA fix for a pipeline is synchronous memory: present the address one stage early (the PC for IF, the address at the end of EX for MEM) so the data arrives in the right stage. That is planned for the FPGA milestone.
 
 #### `uses_rs1` and `uses_rs2` computed in ID
 
@@ -258,6 +258,44 @@ Without them the hazard unit would stall on false dependencies (U-type and J-typ
 #### Retirement from WB, with bubbles skipped
 
 The trace comes from MEM/WB, so it describes instructions in program order exactly as the single-cycle core does, just later. The testbench skips cycles with no retirement and compares the rest against the reference model. That is why the same lock-step test, the same programs, and the same coverage model work on both cores.
+
+## Memory handshake (pipeline only)
+
+The pipeline's instruction and data ports use a ready/valid handshake, so memory can take any number of cycles. This is what a cache or DRAM model needs. The single-cycle core keeps its direct combinational connection to `cf_mem` and stays the known-good baseline.
+
+```
+imem: req_valid, req_ready, addr                                   resp_valid, resp_ready, rdata
+dmem: req_valid, req_ready, addr, we, be[3:0], wdata               resp_valid, resp_ready, rdata
+```
+
+Rules, checked by assertions in `cf_core_pipe_sva.sv`:
+
+- A request is accepted on a cycle with `req_valid && req_ready`. A response is taken on a cycle with `resp_valid && resp_ready`.
+- Once `req_valid` is high, it and the request fields stay unchanged until the request is accepted.
+- Each port has at most one request outstanding. The response can come in the same cycle the request is accepted (zero latency) or any number of cycles later.
+- Read data is only meaningful while `resp_valid` is high. The simulation responder drives `0xDEADBEEF` at all other times, so using data early fails loudly.
+
+The response side has a `resp_ready` as well. The data port always takes its response at once. The instruction port may not be able to: if a data wait or a load-use stall starts while a fetch is outstanding, IF/ID can't take the instruction yet, and the responder holds it until it can. Without `resp_ready`, IF would need its own one-instruction buffer.
+
+### What each stage does while waiting
+
+| Situation | What happens |
+|---|---|
+| Fetch outstanding | `pc` holds and IF/ID gets a bubble each cycle. ID, EX, MEM and WB keep going, so older instructions finish. |
+| Load or store waiting in MEM | `pc`, IF/ID, ID/EX and EX/MEM freeze, and MEM/WB gets a bubble, so nothing writes the register file or retires. The request was sent once (`d_pending`), so a store is never repeated. |
+| Both at once | The MEM wait wins: the whole pipeline above WB freezes. |
+| Redirect or stop while a fetch is outstanding | The fetch still completes, and its instruction is thrown away (`f_discard`). Then fetch starts at the new PC. Cancelling a request that memory has already accepted would need a cancel signal on the interface, so this is the simplest correct rule. |
+| Halt or trap | `fetch_stop` stops new fetch requests. A fetch already outstanding completes and is thrown away. |
+
+A new fetch only starts on a cycle where IF/ID could take the instruction. With zero-latency memory the response then comes back in the same cycle, which is why the zero-latency cycle counts match the old combinational memory exactly.
+
+### Forwarding into a frozen EX
+
+When MEM starts waiting, the instruction in WB still finishes that cycle, and the instruction in EX may be using its value through MEM/WB forwarding. From the next cycle WB holds a bubble, so that forwarding path is gone, but EX is still frozen. To keep the value, EX copies its forwarded operands back into ID/EX on every frozen cycle. A load in MEM can never be the source here: the load-use stall guarantees the instruction that needs it is still in ID.
+
+### Counting cycles
+
+`stall_load_use` and `flush_redirect` only count on cycles where the pipeline moves, so a stall or redirect that sits in a frozen pipeline is counted once.
 
 ## Open decisions
 

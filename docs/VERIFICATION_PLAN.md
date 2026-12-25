@@ -188,6 +188,25 @@ The testbench counts cycles, retired instructions, retired loads and stores, loa
 - Random programs with backward branches, so loops stress the flush logic.
 - A load-use stall and a redirect in the same cycle window as a trap (only partly hit by random misaligned programs).
 
+## Memory system additions
+
+### Ready/valid memory ports
+
+The pipeline's memory ports now use a handshake (see ARCHITECTURE.md, "Memory handshake"). Four checks cover it:
+
+1. Zero latency. Every existing test still runs with memory answering in the same cycle. The pipeline's cycle counts must match the numbers from before the handshake exactly. That proves the change only added the ability to wait.
+2. Random latency (`test_latency_*`, pipeline only). The testbench drives the responders' `accept_en` and `resp_en` inputs at random each cycle, with odds chosen per seed, so requests wait for `req_ready` and responses come back from zero to many cycles later. Directed and C programs run with 10 seeds each (`CF_LATENCY_SEEDS`), 30 random programs, every trap program and every benchmark. Lock-step against the reference model must pass every time.
+3. Fixed latency. The directed and C programs also run on a build with `MEM_LATENCY=3`, so the responder's own latency counter is tested without the testbench's help.
+4. Assertions: requests stay stable until accepted, at most one request outstanding per port, no second request while one is outstanding, every response matches an accepted request, and nothing reaches WB in the cycle after a MEM wait.
+
+The responder drives `0xDEADBEEF` on its read data whenever `resp_valid` is low, so a core that uses data before the response gets wrong results instead of lucky right ones.
+
+### Handshake mutants
+
+Eight mutants in `scripts/mutation_smoke.py`: PC moves while a fetch is outstanding, a stale fetch is used after a redirect, fetch ignores `req_ready`, MEM/WB isn't bubbled during a data wait, EX/MEM isn't frozen, a frozen EX keeps a stale operand, IF/ID keeps moving during a data wait, and a load leaves MEM before its response. Most of them can only be caught by the slow-memory tests, because at zero latency the code they break never runs.
+
+The mutation check rebuilds the simulator for every mutant, so CI doesn't run it on every push. Adding the `mutation` label to a pull request runs it twice, with and without assertions (`.github/workflows/mutation.yml`).
+
 ## Failure modes to watch for
 
 These are the bugs that single-cycle RV32I cores most often ship with. Each has at least one test or assertion aimed at it.
