@@ -7,7 +7,8 @@ means the tests have a blind spot. The original file is always restored.
 
 Shared-module mutants affect both cores; core-specific mutants are only
 caught by that core's runs. The regression runs both cores every time, with
-5 random seeds per core to keep it quick.
+5 random seeds per core to keep it quick. The slow-memory tests run on the
+pipeline with 2 seeds per program.
 
 Usage: python3 scripts/mutation_smoke.py [-k <pytest filter>] [--only <name>]
 """
@@ -74,7 +75,7 @@ MUTANTS = [
     ("pipe_no_flush_on_redirect", "rtl/core/cf_core_pipe.sv",
      "assign flush = ex_redirect || ex_stop;", "assign flush = ex_stop;"),
     ("pipe_flush_keeps_id_ex", "rtl/core/cf_core_pipe.sv",
-     "      if (flush || stall) begin", "      if (stall) begin"),
+     "end else if (flush || stall) begin", "end else if (stall) begin"),
     ("pipe_no_fetch_stop", "rtl/core/cf_core_pipe.sv",
      "        fetch_stop  <= 1'b1;", "        fetch_stop  <= 1'b0;"),
     # Two independent gates stop a trapping store; removing only one is an
@@ -86,12 +87,31 @@ MUTANTS = [
       "assign mem_active = ex_mem.valid && !halted && !rst;"]),
     ("pipe_branch_target_wrong_pc", "rtl/core/cf_core_pipe.sv",
      "(id_ex.pc + id_ex.imm)", "(if_id.pc + id_ex.imm)"),
+
+    # ---- memory handshake (ready/valid ports) ----
+    ("mem_pc_moves_during_fetch_wait", "rtl/core/cf_core_pipe.sv",
+     "        end else if (if_got) begin", "        end else if (1'b1) begin"),
+    ("mem_stale_fetch_after_redirect", "rtl/core/cf_core_pipe.sv",
+     "f_discard <= (f_state_next != F_IDLE) && (f_discard || (flush && adv && !halted));",
+     "f_discard <= 1'b0;"),
+    ("mem_fetch_ignores_ready", "rtl/core/cf_core_pipe.sv",
+     "assign f_accept = imem_req_valid && imem_req_ready;", "assign f_accept = imem_req_valid;"),
+    ("mem_wb_not_bubbled_during_wait", "rtl/core/cf_core_pipe.sv",
+     "mem_wb.valid <= 1'b0;   // MEM is waiting", "mem_wb.valid <= ex_mem.valid;   // MEM is waiting"),
+    ("mem_ex_mem_not_frozen", "rtl/core/cf_core_pipe.sv",
+     "      if (adv) begin\n        ex_mem.valid", "      if (1'b1) begin\n        ex_mem.valid"),
+    ("mem_frozen_ex_keeps_stale_operand", "rtl/core/cf_core_pipe.sv",
+     "        id_ex.rs1_val <= ex_rs1;\n        id_ex.rs2_val <= ex_rs2;", "        // operands not refreshed"),
+    ("mem_ifid_moves_during_data_wait", "rtl/core/cf_core_pipe.sv",
+     "      if (adv) begin\n        if (ex_redirect) begin", "      if (1'b1) begin\n        if (ex_redirect) begin"),
+    ("mem_load_done_before_response", "rtl/core/cf_core_pipe.sv",
+     "assign mem_done = mem_needs && d_taken;", "assign mem_done = mem_needs && (d_taken || d_accept);"),
 ]
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("-k", default="directed or c_sort or trap or random")
+    ap.add_argument("-k", default="directed or c_sort or trap or random or latency_program or latency_fixed3")
     ap.add_argument("--only", help="run a single mutant by name")
     args = ap.parse_args()
 
@@ -125,7 +145,7 @@ def main() -> int:
                 [sys.executable, "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider",
                  str(ROOT / "verification" / "cocotb" / "test_core.py"), "-k", args.k],
                 capture_output=True, text=True,
-                env={**os.environ, "CF_RANDOM_SEEDS": "5"})
+                env={**os.environ, "CF_RANDOM_SEEDS": "5", "CF_LATENCY_SEEDS": "2"})
             caught = res.returncode != 0
             summary = [l for l in res.stdout.splitlines() if l.startswith("FAILED")][:1]
             print(f"[{'caught' if caught else 'SURVIVED'}] {name}  {summary[0] if summary else ''}")

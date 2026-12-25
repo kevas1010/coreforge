@@ -11,6 +11,8 @@ Every core-level test runs twice, once per core:
     CF_RANDOM_SEEDS=500 pytest verification/cocotb -k random
     CF_NO_ASSERT=1 pytest verification/cocotb       # testbench checks only, SVA off
     CF_WAVES=1 pytest verification/cocotb -k "directed and mem and pipe"   # dump waves
+    pytest verification/cocotb -k latency           # pipeline with slow, random-latency memory
+    CF_LATENCY_SEEDS=100 pytest verification/cocotb -k latency
 
 Each program runs in its own simulator process (fresh memory, fresh state).
 Per-run artefacts go to build/sim/<core>/<test-name>/: sim log, coverage
@@ -41,6 +43,7 @@ NO_ASSERT = os.environ.get("CF_NO_ASSERT", "0") == "1"
 COVERAGE = os.environ.get("CF_CODE_COVERAGE", "0") == "1"
 RANDOM_SEEDS = int(os.environ.get("CF_RANDOM_SEEDS", "100"))
 RANDOM_LEN = int(os.environ.get("CF_RANDOM_LEN", "400"))
+LATENCY_SEEDS = int(os.environ.get("CF_LATENCY_SEEDS", "10"))
 
 # The simulator process imports the tb_*.py modules from this directory.
 os.environ["PYTHONPATH"] = os.pathsep.join(
@@ -74,13 +77,20 @@ def _build(toplevel: str, sources, build_dir: Path, parameters=None):
 _RUNNERS: dict = {}
 
 
+def soc_build(core: str, mem_latency: int = 0):
+    """Build (once per session) the SoC for one core. The returned name is
+    also the directory under build/sim/ that its runs write to."""
+    name = core if mem_latency == 0 else f"{core}_lat{mem_latency}"
+    if name not in _RUNNERS:
+        build_dir = BUILD / "verilator_soc" / f"{name}_{'waves' if WAVES else 'nowaves'}{'_noassert' if NO_ASSERT else ''}"
+        _RUNNERS[name] = (name, _build("cf_soc", RTL + SVA, build_dir,
+                                       {"PIPELINED": CORES[core], "MEM_LATENCY": mem_latency}))
+    return _RUNNERS[name]
+
+
 @pytest.fixture(scope="session", params=list(CORES))
 def soc_runner(request):
-    core = request.param
-    if core not in _RUNNERS:
-        build_dir = BUILD / "verilator_soc" / f"{core}_{'waves' if WAVES else 'nowaves'}{'_noassert' if NO_ASSERT else ''}"
-        _RUNNERS[core] = (core, _build("cf_soc", RTL + SVA, build_dir, {"PIPELINED": CORES[core]}))
-    return _RUNNERS[core]
+    return soc_build(request.param)
 
 
 @pytest.fixture(scope="session")
@@ -96,9 +106,10 @@ def write_hex(path: Path, words) -> Path:
 
 
 def run_program(core_runner, name: str, hex_path: Path, expect: str = "pass",
-                console: str | None = None, max_cycles: int = 200000):
+                console: str | None = None, max_cycles: int = 200000,
+                jitter: int | None = None, sim_dir: str | None = None):
     core, runner = core_runner
-    test_dir = SIM / core / name
+    test_dir = SIM / (sim_dir or core) / name
     test_dir.mkdir(parents=True, exist_ok=True)
     env = {
         "CF_HEX": str(hex_path),
@@ -109,6 +120,8 @@ def run_program(core_runner, name: str, hex_path: Path, expect: str = "pass",
     }
     if console:
         env["CF_CONSOLE"] = console
+    if jitter is not None:
+        env["CF_MEM_JITTER"] = str(jitter)
     results = runner.test(
         hdl_toplevel="cf_soc",
         test_module="tb_core",
@@ -186,17 +199,20 @@ TRAPS = {
 }
 
 
-@pytest.mark.parametrize("name", list(TRAPS))
-def test_trap(soc_runner, name):
-    words, cause = TRAPS[name]
+def trap_hex(name: str) -> Path:
+    words, _ = TRAPS[name]
     # x28 = console address, x29 = 'X'. The store after the faulting
     # instruction must never happen: if it does, the console output differs
     # from the reference model's and the test fails.
     prologue = enc.li(28, 0x1000_0000) + enc.li(29, ord("X"))
     shadow = [enc.store("sb", 29, 28, 0)]
-    hex_path = write_hex(BUILD / "trap_programs" / f"{name}.hex",
-                         prologue + [enc.NOP] + words + shadow + [enc.ECALL])
-    run_program(soc_runner, f"trap_{name}", hex_path, expect=f"trap:{cause}")
+    return write_hex(BUILD / "trap_programs" / f"{name}.hex",
+                     prologue + [enc.NOP] + words + shadow + [enc.ECALL])
+
+
+@pytest.mark.parametrize("name", list(TRAPS))
+def test_trap(soc_runner, name):
+    run_program(soc_runner, f"trap_{name}", trap_hex(name), expect=f"trap:{TRAPS[name][1]}")
 
 
 def test_ebreak_halts(soc_runner):
@@ -230,6 +246,49 @@ def test_random_misaligned(soc_runner, seed):
     words = generate(10_000 + seed, RANDOM_LEN, misaligned=True)
     hex_path = write_hex(BUILD / "random_programs" / f"mis_seed{seed}.hex", words)
     run_program(soc_runner, f"random_misaligned_seed{seed}", hex_path, expect="any")
+
+
+# ---------------------------------------------------------------------------
+# Slow memory (pipeline only). Memory latency changes when instructions
+# retire, never what they do, so every program must still match the reference
+# model in lock-step. These runs write to build/sim/pipe_jitter/ and
+# build/sim/pipe_lat3/, so `make cpi` keeps reporting the zero-latency numbers.
+# ---------------------------------------------------------------------------
+LATENCY_PROGRAMS = DIRECTED + ["sort"]
+
+
+@pytest.mark.parametrize("seed", range(LATENCY_SEEDS))
+@pytest.mark.parametrize("name", LATENCY_PROGRAMS)
+def test_latency_program(programs, name, seed):
+    run_program(soc_build("pipe"), f"{name}_seed{seed}", programs / f"{name}.hex",
+                jitter=seed, sim_dir="pipe_jitter")
+
+
+@pytest.mark.parametrize("seed", range(3 * LATENCY_SEEDS))
+def test_latency_random(seed):
+    words = generate(seed, RANDOM_LEN)
+    hex_path = write_hex(BUILD / "random_programs" / f"seed{seed}.hex", words)
+    run_program(soc_build("pipe"), f"random_seed{seed}", hex_path, expect="halt",
+                jitter=1000 + seed, sim_dir="pipe_jitter")
+
+
+@pytest.mark.parametrize("name", list(TRAPS))
+def test_latency_trap(name):
+    run_program(soc_build("pipe"), f"trap_{name}", trap_hex(name), expect=f"trap:{TRAPS[name][1]}",
+                jitter=2000 + list(TRAPS).index(name), sim_dir="pipe_jitter")
+
+
+@pytest.mark.parametrize("name", BENCHMARKS)
+def test_latency_bench(programs, name):
+    run_program(soc_build("pipe"), f"bench_{name}", programs / f"{name}.hex",
+                console=f"{name} ok, checksum=0x", jitter=3000, sim_dir="pipe_jitter",
+                max_cycles=5_000_000)
+
+
+@pytest.mark.parametrize("name", LATENCY_PROGRAMS)
+def test_latency_fixed3(programs, name):
+    # The SystemVerilog responder on its own, at a fixed 3-cycle latency.
+    run_program(soc_build("pipe", mem_latency=3), name, programs / f"{name}.hex")
 
 
 # ---------------------------------------------------------------------------
