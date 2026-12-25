@@ -18,6 +18,10 @@ test_core.py sets for each program:
   CF_STATS_OUT    optional path for cycle/instruction/stall/load/store counts (JSON)
   CF_MEM_JITTER   optional seed: delay the pipeline's memory at random (see
                   MemJitter below). Unset means zero-latency memory.
+  CF_DRAM_LATENCY optional: put the fixed-latency DRAM timing model (see
+                  DramModel below) in front of the pipeline's memory
+  CF_CORE         which core this run is on ("sc", or a name starting with
+                  "pipe"); on the pipeline the cycle formula is checked
 """
 
 from __future__ import annotations
@@ -74,6 +78,57 @@ class MemJitter:
             await FallingEdge(self.dut.clk)
 
 
+class DramModel:
+    """Fixed-latency DRAM timing in front of both pipeline ports.
+
+    One channel serves one request at a time, in the order they were
+    accepted. When a fetch and a load or store are accepted in the same cycle,
+    the data request goes first and the fetch waits behind it. Each request
+    takes `latency` cycles from the moment the channel starts on it. Console
+    accesses don't go to DRAM and answer on the next cycle.
+
+    The model only decides when each response is released (through the
+    responders' resp_en inputs). The data itself still comes from cf_mem,
+    read when the request was accepted, so there is one copy of memory and
+    the reference model stays the only judge of what is right."""
+
+    def __init__(self, dut, latency: int):
+        assert latency >= 1, "the DRAM model needs a latency of at least 1 cycle"
+        self.dut = dut
+        self.latency = latency
+        self.cycle = 0
+        self.free_at = 0                      # first cycle the channel is idle
+        self.due = {port: None for port in PORTS}
+
+    async def run(self) -> None:
+        dut = self.dut
+        for port in PORTS:
+            getattr(dut, f"{port}_accept_en").value = 1
+            getattr(dut, f"{port}_resp_en").value = 0
+        while True:
+            await ReadOnly()
+            accepted = []
+            if int(dut.dbg_dmem_accept.value):          # data first
+                accepted.append(("dmem", bool(int(dut.dbg_dmem_io.value))))
+            if int(dut.dbg_imem_accept.value):
+                accepted.append(("imem", False))
+            for port, console in accepted:
+                if console:
+                    self.due[port] = self.cycle + 1
+                else:
+                    start = max(self.cycle, self.free_at)
+                    self.due[port] = start + self.latency
+                    self.free_at = self.due[port]
+            for port in PORTS:
+                if int(getattr(dut, f"dbg_{port}_resp").value):
+                    self.due[port] = None
+            await FallingEdge(dut.clk)
+            self.cycle += 1
+            for port in PORTS:
+                due = self.due[port]
+                getattr(dut, f"{port}_resp_en").value = int(due is not None and self.cycle >= due)
+
+
 def memory_full_speed(dut) -> None:
     for port in PORTS:
         getattr(dut, f"{port}_accept_en").value = 1
@@ -104,6 +159,8 @@ async def lockstep(dut):
     await reset(dut)
     if os.environ.get("CF_MEM_JITTER"):
         cocotb.start_soon(MemJitter(dut, int(os.environ["CF_MEM_JITTER"])).run())
+    if os.environ.get("CF_DRAM_LATENCY"):
+        cocotb.start_soon(DramModel(dut, int(os.environ["CF_DRAM_LATENCY"])).run())
 
     retired = 0
     trap_seen = None
@@ -112,6 +169,8 @@ async def lockstep(dut):
     flushes = 0
     loads = 0
     stores = 0  # includes console stores
+    fetch_stalls = 0
+    data_stalls = 0
     for cycle in range(max_cycles):
         # Sample mid-cycle, once all combinational logic has settled
         # (ReadOnly), before the rising edge that commits the instruction.
@@ -123,6 +182,8 @@ async def lockstep(dut):
             console.append(int(dut.console_data.value))
         stalls += int(dut.stall_load_use.value)
         flushes += int(dut.flush_redirect.value)
+        fetch_stalls += int(dut.stall_fetch.value)
+        data_stalls += int(dut.stall_mem.value)
 
         regs_before = list(iss.regs)
         if int(dut.ret_valid.value):
@@ -215,9 +276,20 @@ async def lockstep(dut):
     # `cycles` counts clock cycles from reset release up to and including
     # the cycle in which the last instruction retired.
     stats = {"retired": retired, "cycles": cycles, "load_use_stalls": stalls,
-             "redirect_flushes": flushes, "loads": loads, "stores": stores}
+             "redirect_flushes": flushes, "fetch_stall_cycles": fetch_stalls,
+             "data_stall_cycles": data_stalls, "loads": loads, "stores": stores}
     if os.environ.get("CF_STATS_OUT"):
         Path(os.environ["CF_STATS_OUT"]).write_text(json.dumps(stats))
     dut._log.info("retired %d instructions in %d cycles (CPI %.3f), %d load-use stalls, "
-                  "%d redirects, console=%r", retired, cycles, cycles / max(retired, 1),
-                  stalls, flushes, console.decode(errors="replace"))
+                  "%d redirects, %d fetch stall cycles, %d data stall cycles, console=%r",
+                  retired, cycles, cycles / max(retired, 1), stalls, flushes,
+                  fetch_stalls, data_stalls, console.decode(errors="replace"))
+
+    # Every lost cycle on the pipeline has exactly one cause, so the counters
+    # must add up to the cycle count. A mismatch means a counter is wrong.
+    if os.environ.get("CF_CORE", "").startswith("pipe") and trap_seen is None:
+        want = retired + 4 + stalls + 2 * flushes + fetch_stalls + data_stalls
+        assert cycles == want, (
+            f"cycle formula off by {cycles - want}: {cycles} cycles, but {retired} instructions "
+            f"+ 4 fill + {stalls} load-use + 2 x {flushes} redirects + {fetch_stalls} fetch "
+            f"stalls + {data_stalls} data stalls = {want}")

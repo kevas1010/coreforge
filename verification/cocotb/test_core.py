@@ -107,7 +107,8 @@ def write_hex(path: Path, words) -> Path:
 
 def run_program(core_runner, name: str, hex_path: Path, expect: str = "pass",
                 console: str | None = None, max_cycles: int = 200000,
-                jitter: int | None = None, sim_dir: str | None = None):
+                jitter: int | None = None, sim_dir: str | None = None,
+                dram_latency: int | None = None):
     core, runner = core_runner
     test_dir = SIM / (sim_dir or core) / name
     test_dir.mkdir(parents=True, exist_ok=True)
@@ -117,11 +118,14 @@ def run_program(core_runner, name: str, hex_path: Path, expect: str = "pass",
         "CF_MAX_CYCLES": str(max_cycles),
         "CF_COV_OUT": str(test_dir / "func_cov.json"),
         "CF_STATS_OUT": str(test_dir / "stats.json"),
+        "CF_CORE": core,
     }
     if console:
         env["CF_CONSOLE"] = console
     if jitter is not None:
         env["CF_MEM_JITTER"] = str(jitter)
+    if dram_latency is not None:
+        env["CF_DRAM_LATENCY"] = str(dram_latency)
     results = runner.test(
         hdl_toplevel="cf_soc",
         test_module="tb_core",
@@ -289,6 +293,31 @@ def test_latency_bench(programs, name):
 def test_latency_fixed3(programs, name):
     # The SystemVerilog responder on its own, at a fixed 3-cycle latency.
     run_program(soc_build("pipe", mem_latency=3), name, programs / f"{name}.hex")
+
+
+# ---------------------------------------------------------------------------
+# Fixed-latency DRAM timing model in front of the pipeline (DramModel in
+# tb_core.py). The directed and C programs run at 20 cycles in every
+# regression. The benchmark sweep is long, so it only runs with
+# CF_DRAM_SWEEP=1 (`make dram`), and writes to build/sim/pipe_dram<L>/.
+# ---------------------------------------------------------------------------
+DRAM_SWEEP = os.environ.get("CF_DRAM_SWEEP", "0") == "1"
+DRAM_LATENCIES = [int(x) for x in os.environ.get("CF_DRAM_LATENCIES", "10,20,50").split(",")]
+
+
+@pytest.mark.parametrize("name", LATENCY_PROGRAMS)
+def test_dram_program(programs, name):
+    run_program(soc_build("pipe"), name, programs / f"{name}.hex",
+                dram_latency=20, sim_dir="pipe_dram20", max_cycles=1_000_000)
+
+
+@pytest.mark.skipif(not DRAM_SWEEP, reason="long; run with CF_DRAM_SWEEP=1 or make dram")
+@pytest.mark.parametrize("name", BENCHMARKS)
+@pytest.mark.parametrize("latency", DRAM_LATENCIES)
+def test_dram_sweep(programs, latency, name):
+    run_program(soc_build("pipe"), f"bench_{name}", programs / f"{name}.hex",
+                console=f"{name} ok, checksum=0x", dram_latency=latency,
+                sim_dir=f"pipe_dram{latency}", max_cycles=20_000_000)
 
 
 # ---------------------------------------------------------------------------
