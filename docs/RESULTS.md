@@ -2,6 +2,33 @@
 
 Every number here came from a command that was actually run, with the tool versions listed. If you rerun something and get a different number, replace the entry and note the date and machine. Anything not measured yet is in the "Not measured" section at the bottom, not here.
 
+## Memory benchmarks: baseline before the memory system (2026-12-25)
+
+Six C programs in `benchmarks/` that each stress memory in a known way. This run sets the baseline: memory still answers in zero cycles, so every cycle the pipeline loses here is a load-use stall or a branch redirect. Once memory has latency, the same programs show what memory costs.
+
+Run on the GitHub Actions `ubuntu-24.04` runner by the CI workflow (`make coverage`, then `make cpi`), not on my laptop yet. Verilator 5.020, riscv64-unknown-elf-gcc 13.2.0, cocotb 1.9.2.
+
+Regression: 285 passed, 0 failed. That is the 273 from milestone 2 plus the six benchmarks on each core.
+
+| Benchmark | What it does | Instructions | Loads | Stores | Load-use stalls | Redirects | Pipeline cycles | Pipeline CPI |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| seq_sum | sums a 4 KB array in order, 4 passes | 24,773 | 4,127 | 2,080 | 23 | 6,173 | 37,146 | 1.499 |
+| stride | adds to one word every 64 bytes of 16 KB, 8 passes | 27,860 | 2,334 | 6,175 | 22 | 6,428 | 40,742 | 1.462 |
+| ptr_chase | follows a scrambled linked list over 8 KB, 8 laps | 21,992 | 4,129 | 2,594 | 25 | 4,383 | 30,787 | 1.400 |
+| matmul | 16 x 16 integer matrix multiply, shift-and-add multiply | 104,149 | 8,490 | 1,579 | 22 | 21,787 | 147,749 | 1.419 |
+| small_loop | 4,096 xorshift steps, one per loop trip | 32,959 | 35 | 35 | 26 | 4,129 | 41,247 | 1.251 |
+| big_loop | the same 4,096 steps, 128 per loop trip | 24,827 | 33 | 33 | 24 | 63 | 24,981 | 1.006 |
+
+The single-cycle core takes exactly one cycle per instruction on all six. Every pipeline row satisfies cycles = instructions + 4 + load-use stalls + 2 x redirects, which `cpi_report.py` now checks for each benchmark.
+
+What the numbers say:
+
+- Redirects are nearly all of the lost cycles. Each taken loop branch costs 2 cycles, so a short loop body pays a lot: small_loop runs 8 instructions per trip plus 2 redirect cycles, which is CPI 1.25.
+- big_loop does the same work as small_loop with 25% fewer instructions and 39% fewer cycles, because unrolling removes almost every loop branch. With an instruction cache smaller than its 3 KB body, that should reverse.
+- Load-use stalls are about 25 per program, and that count is about the same in all six, so it looks like the shared start-up and console code, not the kernels. That means ptr_chase gets none in its main loop even though each load depends on the last one. The likely reason is that GCC puts another instruction between the load of `next` and its use; checking that in `build/programs/ptr_chase.dis` is still to do.
+- The store counts include the start-up code clearing `.bss`: 4,096 of stride's 6,175 stores are crt0 zeroing its 16 KB array.
+- With zero-latency memory, the access pattern makes no difference yet: stride and seq_sum land within 0.04 CPI of each other.
+
 ## Milestone 2: five-stage pipeline (2026-12-13)
 
 Same machine and tool versions as the milestone 1 run below. All commands below were run after the pipeline was added, so the milestone 1 numbers in this section supersede the older ones further down where they differ.

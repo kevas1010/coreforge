@@ -31,8 +31,9 @@ pip3 install --break-system-packages -r requirements.txt
 make lint        # Verilator -Wall
 make test        # full regression on both cores
 make cpi         # cycles, CPI, stalls, redirects per program
+make bench       # memory benchmarks only, then the CPI report
 make coverage    # regression plus functional and code coverage reports in build/coverage/
-make waves T=hazards CORE=pipe   # VCD for one directed test, open with gtkwave
+make waves T=hazards CORE=pipe   # VCD for one directed test or benchmark, open with gtkwave
 make synth       # Yosys logic synthesis of the core
 make mutation    # inject known bugs, confirm the tests catch each one
 CF_NO_ASSERT=1 make mutation   # same, with the SystemVerilog assertions off
@@ -50,6 +51,7 @@ On WSL2, keep the repo in the Linux filesystem (for example `~/coreforge`) rathe
 | `verification/lib/` | Instruction encoder, random program generator, functional coverage model |
 | `verification/sva/` | SystemVerilog assertions, bound into the core |
 | `verification/programs/` | Directed assembly tests and C test programs |
+| `benchmarks/` | C programs that stress memory in known ways, for the memory system work |
 | `reference_model/` | Python RV32I instruction set simulator |
 | `firmware/` | C start-up code, linker script, bare-metal helpers |
 | `synthesis/` | Yosys scripts |

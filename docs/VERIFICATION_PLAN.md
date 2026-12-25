@@ -35,6 +35,10 @@ Checking only final results (a checksum at the end of a program) finds bugs late
 
 Insertion sort of 16 signed integers, a checksum, a byte/halfword packing check, and console output. Checks compiler-generated code (stack frames, calls, `-O2` scheduling), the C runtime start-up (`firmware/common/crt0.S`), .bss clearing, and the console register. The testbench also checks the console text.
 
+### Memory benchmarks (`benchmarks/*.c`)
+
+Six C programs: sequential sum, 64-byte stride, pointer chase, matrix multiply, and a small and a big loop that compute the same value. They run in lock-step on both cores like sort.c. Each one also checks its own result against a value worked out ahead of time and prints `<name> ok` on the console, which the test checks. They exist to measure the memory system, so their job in the regression is to keep the numbers trustworthy: a benchmark that computed the wrong thing would make its CPI meaningless.
+
 ### Trap tests (generated in `verification/cocotb/test_core.py`)
 
 Each is a NOP, the faulting instruction, then ECALL. The test passes only if the core halts with `trapped = 1` and the expected `trap_cause`, and the faulting instruction does not retire.
@@ -176,7 +180,7 @@ The single-cycle invariants (PC aligned, halt sticky, trap implies halt, PC froz
 
 ### Performance counters
 
-The testbench counts cycles, retired instructions, load-use stalls (`stall_load_use`) and redirects (`flush_redirect`) for every run and writes them to `build/sim/<core>/<test>/stats.json`. `make cpi` tabulates them.
+The testbench counts cycles, retired instructions, retired loads and stores, load-use stalls (`stall_load_use`) and redirects (`flush_redirect`) for every run and writes them to `build/sim/<core>/<test>/stats.json`. `make cpi` tabulates them.
 
 ### Still missing for the pipeline
 
