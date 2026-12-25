@@ -16,12 +16,15 @@ test_core.py sets for each program:
   CF_COV_OUT      optional path for this run's functional coverage JSON
   CF_CONSOLE      optional expected console text (substring match)
   CF_STATS_OUT    optional path for cycle/instruction/stall/load/store counts (JSON)
+  CF_MEM_JITTER   optional seed: delay the pipeline's memory at random (see
+                  MemJitter below). Unset means zero-latency memory.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import random
 import sys
 from pathlib import Path
 
@@ -43,6 +46,40 @@ FIELDS = [  # (RTL port, Retire attribute)
 ]
 
 
+PORTS = ("imem", "dmem")
+
+
+class MemJitter:
+    """Random memory delays for the pipelined core.
+
+    Each cycle, for each port, it decides whether the responder may accept a
+    request (accept_en) and whether it may deliver a response (resp_en). Low
+    accept_en makes a request wait for ready; low resp_en stretches the time
+    to the response. The odds are picked per run from the seed, so some runs
+    are nearly zero latency and some average several cycles per access. The
+    single-cycle core ignores these inputs."""
+
+    def __init__(self, dut, seed: int):
+        self.dut = dut
+        self.rng = random.Random(seed)
+        self.p = {port: (self.rng.uniform(0.5, 1.0),     # chance accept_en is high
+                         self.rng.uniform(0.15, 0.95))   # chance resp_en is high
+                  for port in PORTS}
+
+    async def run(self) -> None:
+        while True:
+            for port, (p_acc, p_resp) in self.p.items():
+                getattr(self.dut, f"{port}_accept_en").value = int(self.rng.random() < p_acc)
+                getattr(self.dut, f"{port}_resp_en").value = int(self.rng.random() < p_resp)
+            await FallingEdge(self.dut.clk)
+
+
+def memory_full_speed(dut) -> None:
+    for port in PORTS:
+        getattr(dut, f"{port}_accept_en").value = 1
+        getattr(dut, f"{port}_resp_en").value = 1
+
+
 async def reset(dut) -> None:
     dut.rst.value = 1
     for _ in range(3):
@@ -62,8 +99,11 @@ async def lockstep(dut):
     cov = Coverage()
     console = bytearray()
 
+    memory_full_speed(dut)
     cocotb.start_soon(Clock(dut.clk, 10, units="ns").start())
     await reset(dut)
+    if os.environ.get("CF_MEM_JITTER"):
+        cocotb.start_soon(MemJitter(dut, int(os.environ["CF_MEM_JITTER"])).run())
 
     retired = 0
     trap_seen = None
