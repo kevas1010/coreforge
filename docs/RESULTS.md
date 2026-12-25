@@ -168,6 +168,8 @@ With the assertions on, six mutants are stopped by an assertion before the testb
 
 With zero-latency memory the pipeline still takes exactly the cycles it took before: the counts match on all 136 programs from milestone 2 and on the six benchmarks. The cycle formula with fetch and data stalls is checked at the end of every run that halts normally.
 
+`make latency` also passed (136 tests, run in four processes): 100 random latency seeds for every program on all four builds, 10 for matmul, and 100 seeds for each of the 20 random programs.
+
 Functional coverage is 181 of 181 bins on both cores. Line and toggle coverage is 719 of 739 (97%) for the pipeline with its caches and 347 of 377 (92%) for the single-cycle core. The new uncovered points are the burst-length signals, whose upper bits never toggle with fixed line sizes, the store path of the write-through cache inside the write-back build, and in the single-cycle build the memory ports it does not use.
 
 ### Synthesis of the core (`make synth`)
