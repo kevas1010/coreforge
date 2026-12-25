@@ -56,18 +56,20 @@ if tot["pipe"][1]:
                  f"sc CPI {tot['sc'][0]/tot['sc'][1]:.3f}, pipe CPI {tot['pipe'][0]/tot['pipe'][1]:.3f}")
 
 if bench:
-    lines += ["", "Memory benchmarks, pipeline CPI split into where the cycles went "
-              "(each column is cycles per instruction):", "",
-              "| benchmark | instr | loads | stores | mem ops / instr | sc cycles | pipe cycles | pipe CPI "
-              "| base | fill | load-use | redirects | formula |",
+    lines += ["", "Memory benchmarks. The last three numeric columns split the pipeline's CPI: "
+              "1 per instruction, plus load-use stall cycles and redirect cycles per instruction "
+              "(the 4 fill cycles round to 0.000 on programs this long).", "",
+              "| benchmark | instr | loads | stores | mem ops / instr | load-use stalls | redirects "
+              "| sc cycles | pipe cycles | pipe CPI | + load-use | + redirects | formula |",
               "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|"]
     for name, sc, pp in bench:
         n = pp["retired"]
         loads, stores = pp.get("loads", 0), pp.get("stores", 0)
         diff = pp["cycles"] - expected_pipe_cycles(pp)
         check = "ok" if diff == 0 else f"off by {diff}"
-        lines.append(f"| {name} | {n} | {loads} | {stores} | {(loads + stores)/n:.3f} | {sc['cycles']} | "
-                     f"{pp['cycles']} | {pp['cycles']/n:.3f} | 1.000 | {FILL/n:.3f} | "
+        lines.append(f"| {name} | {n} | {loads} | {stores} | {(loads + stores)/n:.3f} | "
+                     f"{pp['load_use_stalls']} | {pp['redirect_flushes']} | {sc['cycles']} | "
+                     f"{pp['cycles']} | {pp['cycles']/n:.3f} | "
                      f"{pp['load_use_stalls']/n:.3f} | {2*pp['redirect_flushes']/n:.3f} | {check} |")
 
 text = "\n".join(lines) + "\n"
