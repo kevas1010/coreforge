@@ -1,9 +1,10 @@
 name: dram-sweep
 
-# Runs every benchmark behind the fixed-latency DRAM model at 10, 20 and 50
-# cycles (make dram) and prints the CPI split. It takes a while, so it only
-# runs on request: add the "dram-sweep" label to a pull request, or start it
-# by hand from the Actions tab.
+# Runs every directed program and benchmark behind the fixed-latency DRAM model
+# at 10, 20 and 50 cycles with no cache (the runs of make dram) and prints the
+# CPI split. The regression already covers 20 cycles, so this only runs on
+# request: add the "dram-sweep" label to a pull request, or start it by hand
+# from the Actions tab.
 on:
   pull_request:
     types: [labeled]
@@ -28,12 +29,11 @@ jobs:
             verilator gcc-riscv64-unknown-elf binutils-riscv64-unknown-elf make g++
           pip3 install --break-system-packages -r requirements.txt
 
-      - name: Benchmarks at zero latency and ${{ matrix.latency }}-cycle DRAM
+      - name: Programs behind ${{ matrix.latency }}-cycle DRAM
         run: |
           make programs
           cd verification/cocotb
-          python3 -m pytest -q -k "bench and not latency"
-          CF_DRAM_SWEEP=1 CF_DRAM_LATENCIES=${{ matrix.latency }} python3 -m pytest -q -k dram_sweep
+          CF_DRAM_LATENCIES=${{ matrix.latency }} python3 -m pytest -q -k test_dram
 
       - name: CPI report
         run: python3 scripts/cpi_report.py

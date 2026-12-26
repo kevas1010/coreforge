@@ -1,29 +1,12 @@
 // -----------------------------------------------------------------------------
 // CoreForge: five-stage pipelined RV32I core (milestone 2)
 //
-//   IF  : fetch request at pc
+//   IF  : fetch at pc over a ready/valid port
 //   ID  : decode, immediate, register read (with WB -> ID bypass)
 //   EX  : forwarding muxes, ALU, branch compare, branch/jump resolution,
 //         trap detection
-//   MEM : data memory request (load or store)
+//   MEM : data memory access over a ready/valid port
 //   WB  : register write-back, retirement trace, halt
-//
-// Memory interface: both ports use a ready/valid handshake, so memory can
-// take any number of cycles (see "Memory handshake" in docs/ARCHITECTURE.md).
-//   request : req_valid / req_ready, plus address (and we, be, wdata for data).
-//             Accepted on a cycle with req_valid && req_ready. Once req_valid
-//             is high, it and the request fields stay unchanged until accepted.
-//   response: resp_valid / resp_ready, plus rdata. Taken on a cycle with
-//             resp_valid && resp_ready. It can come in the same cycle as the
-//             request (zero latency) or any number of cycles later.
-// Each port has at most one request outstanding.
-//   * IF waiting: pc holds and IF/ID gets a bubble each cycle. The rest of
-//     the pipeline keeps moving.
-//   * MEM waiting: pc, IF/ID, ID/EX and EX/MEM freeze and MEM/WB gets a
-//     bubble. A frozen EX keeps refreshing its operands from the forwarding
-//     muxes, so a value forwarded from WB in the first frozen cycle is kept.
-//   * A redirect or stop while a fetch is outstanding: the fetch still
-//     completes and its instruction is thrown away.
 //
 // Hazards:
 //   * RAW on ALU results: forwarded from EX/MEM and MEM/WB into EX.
@@ -39,8 +22,18 @@
 // instruction). Older instructions in MEM and WB finish normally, which makes
 // traps precise.
 //
-// The port list matches cf_core_sc, plus ret_trap, so the same SoC and
-// testbench drive both cores.
+// Memory ports: a request is accepted when req_valid && req_ready, and holds
+// still until then. The response comes in the same cycle or any later one.
+// Each port has at most one request outstanding, and stores get a response too.
+//
+//   * IF waiting: if_id takes bubbles, the rest of the pipe keeps moving.
+//   * MEM waiting: everything above WB freezes, WB takes bubbles. A fetch that
+//     completes meanwhile waits in a one-entry buffer (ibuf).
+//   * Redirect or halt with a fetch unfinished: that fetch runs to completion
+//     and its response is dropped (if_kill). Only then is the target fetched.
+//
+// The ret_* and status ports match cf_core_sc, so the same testbench drives
+// both cores.
 // -----------------------------------------------------------------------------
 module cf_core_pipe
   import cf_pkg::*;
@@ -52,20 +45,18 @@ module cf_core_pipe
 
   output logic        imem_req_valid,
   input  logic        imem_req_ready,
-  output logic [31:0] imem_addr,
+  output logic [31:0] imem_req_addr,
   input  logic        imem_resp_valid,
-  output logic        imem_resp_ready,
-  input  logic [31:0] imem_rdata,
+  input  logic [31:0] imem_resp_rdata,
 
   output logic        dmem_req_valid,
   input  logic        dmem_req_ready,
-  output logic [31:0] dmem_addr,
-  output logic        dmem_we,        // request is a store (valid with dmem_req_valid)
-  output logic [3:0]  dmem_be,
-  output logic [31:0] dmem_wdata,
+  output logic [31:0] dmem_req_addr,
+  output logic        dmem_req_we,
+  output logic [3:0]  dmem_req_be,
+  output logic [31:0] dmem_req_wdata,
   input  logic        dmem_resp_valid,
-  output logic        dmem_resp_ready,
-  input  logic [31:0] dmem_rdata,
+  input  logic [31:0] dmem_resp_rdata,
 
   output logic        halted,
   output logic        trapped,
@@ -87,8 +78,8 @@ module cf_core_pipe
   output logic [31:0] dbg_pc,
   output logic        stall_load_use,
   output logic        flush_redirect,
-  output logic        stall_fetch,    // a fetch bubble moves into EX (one lost cycle)
-  output logic        stall_mem       // the pipeline is frozen waiting on a load or store
+  output logic        stall_fetch,
+  output logic        stall_data
 );
 
   // ===========================================================================
@@ -96,7 +87,7 @@ module cf_core_pipe
   // ===========================================================================
   typedef struct packed {
     logic        valid;
-    logic        fetch_bubble;  // bubble because the fetch hadn't returned (for the counter)
+    logic        fetch_bubble; // empty because the fetch had not returned
     logic [31:0] pc;
     logic [31:0] instr;
   } if_id_t;
@@ -171,49 +162,52 @@ module cf_core_pipe
 
   // Hazard control, computed below
   logic stall, flush;
-  logic mem_wait;   // MEM is waiting for data memory: everything above WB freezes
-  logic adv;        // the pipeline above WB moves this cycle
-  assign adv = !mem_wait;
-
-  assign dbg_pc = pc;
+  logic mem_wait;              // MEM is waiting for its response: freeze
 
   // ===========================================================================
   // IF
   // ===========================================================================
-  // A small state machine tracks the one fetch that can be outstanding:
-  //   F_IDLE : nothing outstanding
-  //   F_REQ  : request presented, not yet accepted (address held in f_addr)
-  //   F_WAIT : request accepted, response not yet taken
-  // A new request only starts on a cycle where IF/ID could take the
-  // instruction (if_go). With zero-latency memory the response then arrives
-  // in the same cycle, so the timing is the same as a combinational memory.
-  typedef enum logic [1:0] {F_IDLE, F_REQ, F_WAIT} fetch_state_e;
-  fetch_state_e f_state, f_state_next;
-  logic [31:0]  f_addr;
-  logic         f_discard;       // the outstanding fetch is on the wrong path
-  logic         if_go;           // IF/ID can take a new instruction this cycle
-  logic         f_issue, f_accept, f_taken, if_got;
+  logic        if_sent;        // fetch accepted, response still to come
+  logic        if_kill;        // drop the response of the fetch in progress
+  logic [31:0] if_kill_addr;
+  logic        ibuf_valid;     // fetched instruction that ID could not take yet
+  logic [31:0] ibuf_instr;
 
-  assign if_go   = !rst && !halted && !fetch_stop && adv && !stall && !flush;
-  assign f_issue = (f_state == F_IDLE) && if_go;
+  assign dbg_pc         = pc;
+  assign imem_req_valid = !rst && !if_sent && !ibuf_valid && (if_kill || !fetch_stop);
+  assign imem_req_addr  = if_kill ? if_kill_addr : pc;
 
-  assign imem_req_valid  = f_issue || (f_state == F_REQ);
-  assign imem_addr       = (f_state == F_IDLE) ? pc : f_addr;
-  assign imem_resp_ready = f_discard || if_go;
+  logic        if_ready, if_take, if_flush, if_unfinished;
+  logic [31:0] if_instr;
+  assign if_ready      = ibuf_valid || (imem_resp_valid && !if_kill);
+  assign if_instr      = ibuf_valid ? ibuf_instr : imem_resp_rdata;
+  assign if_flush      = flush && !mem_wait;
+  assign if_take       = if_ready && !flush && !stall && !mem_wait;
+  assign if_unfinished = (imem_req_valid || if_sent) && !imem_resp_valid;
 
-  assign f_accept = imem_req_valid && imem_req_ready;
-  assign f_taken  = imem_resp_valid && imem_resp_ready;
-  // The instruction at pc arrived and goes into IF/ID this cycle.
-  assign if_got   = f_taken && !f_discard;
+  always_ff @(posedge clk) begin
+    if (rst) begin
+      if_sent    <= 1'b0;
+      if_kill    <= 1'b0;
+      ibuf_valid <= 1'b0;
+    end else begin
+      if (imem_resp_valid)                       if_sent <= 1'b0;
+      else if (imem_req_valid && imem_req_ready) if_sent <= 1'b1;
 
-  always_comb begin
-    f_state_next = f_state;
-    case (f_state)
-      F_IDLE: if (f_issue) f_state_next = !f_accept ? F_REQ : (f_taken ? F_IDLE : F_WAIT);
-      F_REQ:  if (f_accept) f_state_next = f_taken ? F_IDLE : F_WAIT;
-      F_WAIT: if (f_taken) f_state_next = F_IDLE;
-      default: f_state_next = F_IDLE;
-    endcase
+      if (if_flush && if_unfinished) begin
+        if_kill      <= 1'b1;
+        if_kill_addr <= imem_req_addr;
+      end else if (imem_resp_valid) begin
+        if_kill <= 1'b0;
+      end
+
+      if (if_flush || if_take) begin
+        ibuf_valid <= 1'b0;
+      end else if (imem_resp_valid && !if_kill) begin
+        ibuf_valid <= 1'b1;
+        ibuf_instr <= imem_resp_rdata;
+      end
+    end
   end
 
   // ===========================================================================
@@ -381,7 +375,7 @@ module cf_core_pipe
     .funct3     (ex_mem.instr[14:12]),
     .addr       (ex_mem.alu_y),
     .store_data (ex_mem.store_data),
-    .mem_rdata  (dmem_rdata),
+    .mem_rdata  (dmem_resp_rdata),
     .byte_en    (mem_be),
     .mem_wdata  (mem_store_wdata),
     .load_data  (mem_load_data),
@@ -392,22 +386,20 @@ module cf_core_pipe
   logic mem_active;
   assign mem_active = ex_mem.valid && !ex_mem.trap && !halted && !rst;
 
-  // One data request per load or store. d_pending is set once the request
-  // is accepted, so a store is sent exactly once however long memory takes.
-  logic mem_needs, d_pending, d_accept, d_taken, mem_done;
-  assign mem_needs = mem_active && (ex_mem.mem_read || ex_mem.mem_write);
+  logic mem_access, mem_sent;  // mem_sent: accepted, response still to come
+  assign mem_access = mem_active && (ex_mem.mem_read || ex_mem.mem_write);
+  assign mem_wait   = mem_access && !dmem_resp_valid;
 
-  assign dmem_req_valid  = mem_needs && !d_pending;
-  assign dmem_addr       = ex_mem.alu_y;
-  assign dmem_we         = ex_mem.mem_write;
-  assign dmem_be         = ex_mem.mem_write ? mem_be : 4'b0000;
-  assign dmem_wdata      = mem_store_wdata;
-  assign dmem_resp_ready = 1'b1;   // MEM always takes its response at once
+  always_ff @(posedge clk) begin
+    if (rst || dmem_resp_valid)                mem_sent <= 1'b0;
+    else if (dmem_req_valid && dmem_req_ready) mem_sent <= 1'b1;
+  end
 
-  assign d_accept = dmem_req_valid && dmem_req_ready;
-  assign d_taken  = dmem_resp_valid && dmem_resp_ready;
-  assign mem_done = mem_needs && d_taken;
-  assign mem_wait = mem_needs && !mem_done;
+  assign dmem_req_valid = mem_access && !mem_sent;
+  assign dmem_req_addr  = ex_mem.alu_y;
+  assign dmem_req_we    = ex_mem.mem_write;
+  assign dmem_req_be    = ex_mem.mem_write ? mem_be : 4'b0000;
+  assign dmem_req_wdata = mem_store_wdata;
 
   logic [31:0] mem_result;
   always_comb begin
@@ -437,19 +429,13 @@ module cf_core_pipe
   // on the wrong path.
   assign flush = ex_redirect || ex_stop;
 
-  // Counted only on cycles where the pipeline moves, so a stall or redirect
-  // that sits in a frozen pipeline is counted once.
-  assign stall_load_use = stall && !flush && !halted && adv;
-  assign flush_redirect = ex_redirect && !halted && adv;
-
-  // Memory stall counters. Each cycle lost to memory is counted once:
-  //  * stall_mem: every cycle MEM waits, since each one puts a bubble in WB.
-  //  * stall_fetch: a bubble that IF made while waiting for an instruction,
-  //    counted when it moves into EX. Counting it there rather than when it
-  //    was made skips bubbles that a redirect or a halt throws away anyway,
-  //    which keeps the cycle formula in docs/ARCHITECTURE.md exact.
-  assign stall_mem   = mem_wait && !halted;
-  assign stall_fetch = adv && !flush && !stall && !halted && !if_id.valid && if_id.fetch_bubble;
+  // Each lost cycle is reported once. A fetch bubble counts when it moves from
+  // ID to EX: one that a redirect or halt would have flushed anyway is not
+  // extra time.
+  assign stall_load_use = stall && !flush && !halted && !mem_wait;
+  assign flush_redirect = ex_redirect && !halted && !mem_wait;
+  assign stall_fetch    = if_id.fetch_bubble && !flush && !halted && !mem_wait;
+  assign stall_data     = mem_wait;
 
   // ===========================================================================
   // Sequential logic
@@ -457,10 +443,6 @@ module cf_core_pipe
   always_ff @(posedge clk) begin
     if (rst) begin
       pc          <= RESET_PC;
-      f_state     <= F_IDLE;
-      f_addr      <= RESET_PC;
-      f_discard   <= 1'b0;
-      d_pending   <= 1'b0;
       fetch_stop  <= 1'b0;
       if_id.valid <= 1'b0;
       if_id.fetch_bubble <= 1'b0;
@@ -470,55 +452,37 @@ module cf_core_pipe
       halted      <= 1'b0;
       trapped     <= 1'b0;
       trap_cause  <= 4'd0;
-    end else begin
-      // ---------------- memory handshakes ----------------
-      // These run even after a halt, so an outstanding fetch that is being
-      // thrown away can still complete.
-      f_state <= f_state_next;
-      if (f_issue) f_addr <= pc;
-      // Remember to throw the outstanding fetch away if it was started on a
-      // path that a redirect or stop has just abandoned.
-      f_discard <= (f_state_next != F_IDLE) && (f_discard || (flush && adv && !halted));
-      d_pending <= (d_pending || d_accept) && !d_taken;
-    end
-
-    if (!rst && !halted) begin
+    end else if (mem_wait) begin
+      // ---------------- frozen, WB drains ----------------
+      mem_wb.valid <= 1'b0;
+      // The producer in WB leaves now, so EX has to keep the forwarded value.
+      if (fwd_memwb_rs1) id_ex.rs1_val <= wb_value;
+      if (fwd_memwb_rs2) id_ex.rs2_val <= wb_value;
+    end else if (!halted) begin
       // ---------------- PC and IF/ID ----------------
-      if (adv) begin
-        if (ex_redirect) begin
-          pc          <= ex_target;
-          if_id.valid <= 1'b0;
-          if_id.fetch_bubble <= 1'b0;
-        end else if (ex_stop) begin
-          fetch_stop  <= 1'b1;
-          if_id.valid <= 1'b0;
-          if_id.fetch_bubble <= 1'b0;
-        end else if (stall) begin
-          // hold pc and if_id
-        end else if (fetch_stop) begin
-          if_id.valid <= 1'b0;
-          if_id.fetch_bubble <= 1'b0;
-        end else if (if_got) begin
-          pc          <= pc + 32'd4;
-          if_id.valid <= 1'b1;
-          if_id.fetch_bubble <= 1'b0;
-          if_id.pc    <= pc;
-          if_id.instr <= imem_rdata;
-        end else begin
-          // waiting for the fetch: hold pc, bubble into ID
-          if_id.valid <= 1'b0;
-          if_id.fetch_bubble <= 1'b1;
-        end
+      if (!stall || flush) if_id.fetch_bubble <= 1'b0;
+      if (ex_redirect) begin
+        pc          <= ex_target;
+        if_id.valid <= 1'b0;
+      end else if (ex_stop) begin
+        fetch_stop  <= 1'b1;
+        if_id.valid <= 1'b0;
+      end else if (stall) begin
+        // hold pc and if_id
+      end else if (fetch_stop) begin
+        if_id.valid <= 1'b0;
+      end else if (if_ready) begin
+        pc          <= pc + 32'd4;
+        if_id.valid <= 1'b1;
+        if_id.pc    <= pc;
+        if_id.instr <= if_instr;
+      end else begin
+        if_id.valid        <= 1'b0;
+        if_id.fetch_bubble <= 1'b1;
       end
 
       // ---------------- ID/EX ----------------
-      if (!adv) begin
-        // Frozen behind a MEM wait. Keep the operands current: the value
-        // forwarded from WB this cycle is gone next cycle, because WB gets
-        // a bubble while MEM waits.
-        id_ex.rs1_val <= ex_rs1;
-        id_ex.rs2_val <= ex_rs2;
-      end else if (flush || stall) begin
+      if (flush || stall) begin
         id_ex.valid <= 1'b0;
       end else begin
         id_ex.valid     <= if_id.valid;
@@ -547,43 +511,37 @@ module cf_core_pipe
       end
 
       // ---------------- EX/MEM ----------------
-      if (adv) begin
-        ex_mem.valid      <= id_ex.valid;
-        ex_mem.pc         <= id_ex.pc;
-        ex_mem.instr      <= id_ex.instr;
-        ex_mem.rd         <= id_ex.rd;
-        ex_mem.reg_write  <= id_ex.reg_write && !ex_trap;
-        ex_mem.wb_sel     <= id_ex.wb_sel;
-        ex_mem.mem_read   <= id_ex.mem_read && !ex_trap;
-        ex_mem.mem_write  <= id_ex.mem_write && !ex_trap;
-        ex_mem.alu_y      <= alu_y;
-        ex_mem.pc_plus4   <= ex_pc_plus4;
-        ex_mem.store_data <= ex_rs2;
-        ex_mem.next_pc    <= ex_next_pc;
-        ex_mem.is_halt    <= id_ex.is_halt && !ex_trap;
-        ex_mem.trap       <= ex_trap;
-        ex_mem.trap_cause <= ex_trap_cause;
-      end
+      ex_mem.valid      <= id_ex.valid;
+      ex_mem.pc         <= id_ex.pc;
+      ex_mem.instr      <= id_ex.instr;
+      ex_mem.rd         <= id_ex.rd;
+      ex_mem.reg_write  <= id_ex.reg_write && !ex_trap;
+      ex_mem.wb_sel     <= id_ex.wb_sel;
+      ex_mem.mem_read   <= id_ex.mem_read && !ex_trap;
+      ex_mem.mem_write  <= id_ex.mem_write && !ex_trap;
+      ex_mem.alu_y      <= alu_y;
+      ex_mem.pc_plus4   <= ex_pc_plus4;
+      ex_mem.store_data <= ex_rs2;
+      ex_mem.next_pc    <= ex_next_pc;
+      ex_mem.is_halt    <= id_ex.is_halt && !ex_trap;
+      ex_mem.trap       <= ex_trap;
+      ex_mem.trap_cause <= ex_trap_cause;
 
       // ---------------- MEM/WB ----------------
-      if (!adv) begin
-        mem_wb.valid <= 1'b0;   // MEM is waiting: nothing reaches WB
-      end else begin
-        mem_wb.valid      <= ex_mem.valid;
-        mem_wb.pc         <= ex_mem.pc;
-        mem_wb.instr      <= ex_mem.instr;
-        mem_wb.rd         <= ex_mem.rd;
-        mem_wb.reg_write  <= ex_mem.reg_write;
-        mem_wb.wb_value   <= mem_result;
-        mem_wb.next_pc    <= ex_mem.next_pc;
-        mem_wb.mem_addr   <= (ex_mem.mem_read || ex_mem.mem_write) ? ex_mem.alu_y : 32'd0;
-        mem_wb.mem_rmask  <= ex_mem.mem_read  ? mem_be : 4'b0000;
-        mem_wb.mem_wmask  <= ex_mem.mem_write ? mem_be : 4'b0000;
-        mem_wb.mem_wdata  <= ex_mem.mem_write ? mem_store_wdata : 32'd0;
-        mem_wb.is_halt    <= ex_mem.is_halt;
-        mem_wb.trap       <= ex_mem.trap;
-        mem_wb.trap_cause <= ex_mem.trap_cause;
-      end
+      mem_wb.valid      <= ex_mem.valid;
+      mem_wb.pc         <= ex_mem.pc;
+      mem_wb.instr      <= ex_mem.instr;
+      mem_wb.rd         <= ex_mem.rd;
+      mem_wb.reg_write  <= ex_mem.reg_write;
+      mem_wb.wb_value   <= mem_result;
+      mem_wb.next_pc    <= ex_mem.next_pc;
+      mem_wb.mem_addr   <= (ex_mem.mem_read || ex_mem.mem_write) ? ex_mem.alu_y : 32'd0;
+      mem_wb.mem_rmask  <= ex_mem.mem_read  ? mem_be : 4'b0000;
+      mem_wb.mem_wmask  <= ex_mem.mem_write ? mem_be : 4'b0000;
+      mem_wb.mem_wdata  <= ex_mem.mem_write ? mem_store_wdata : 32'd0;
+      mem_wb.is_halt    <= ex_mem.is_halt;
+      mem_wb.trap       <= ex_mem.trap;
+      mem_wb.trap_cause <= ex_mem.trap_cause;
 
       // ---------------- halt at WB ----------------
       if (mem_wb.valid && mem_wb.trap) begin

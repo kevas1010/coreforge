@@ -6,9 +6,16 @@ Where it stands:
 
 - Milestone 1 is a single-cycle core, the known-good baseline.
 - Milestone 2 is a five-stage pipeline (IF, ID, EX, MEM, WB) with forwarding, load-use stalls, branch flushing and precise traps. Measured CPI across the regression is 1.162.
-- The cocotb testbench runs each program on the core and on a Python instruction set simulator at the same time, and compares every retired instruction. `make mutation` plants 27 known bugs in the RTL one at a time, and the testbench catches all 27, with or without the assertions turned on.
+- The cocotb testbench runs each program on the core and on a Python instruction set simulator at the same time, and compares every retired instruction. `make mutation` plants 56 known bugs in the RTL one at a time, and the testbench catches all 51, with or without the assertions turned on.
+- The pipeline can wait for memory. It runs with an instruction cache, a data cache (write-through or write-back) and a DRAM timing model, and the counters split every program's cycles by cause.
 
-Everything is simulation only so far, and there is no cache yet. Adding a cache and a DRAM timing model is what I'm working on next (see the roadmap below). [docs/PROJECT_STATUS.md](docs/PROJECT_STATUS.md) lists what is done and what isn't, and [docs/RESULTS.md](docs/RESULTS.md) has the measured numbers.
+Everything is simulation only so far. [docs/PROJECT_STATUS.md](docs/PROJECT_STATUS.md) lists what is done and what isn't, and [docs/RESULTS.md](docs/RESULTS.md) has the measured numbers.
+
+## What the memory system showed
+
+![Cycles per instruction by cause, for six benchmarks and four cache setups](docs/images/cpi_split.svg)
+
+With DRAM 20 cycles away and no cache, the six benchmarks average 27.6 cycles per instruction, and about three quarters of that is waiting for instructions. A 1 KB instruction cache and a 1 KB data cache bring the average down to 3.7, or 7.5 times fewer cycles. The data cache does not always help: a program that steps 64 bytes at a time gets slower, because it loads four words for every one it uses. A 3 KB loop gets little from the 1 KB instruction cache and runs at 7 cycles per instruction until the cache is big enough to hold it.
 
 ## Design choices
 
@@ -18,6 +25,7 @@ The full reasoning is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). The main 
 - The testbench checks in lock-step against a reference model instead of comparing a checksum at the end. A mismatch then points at the exact instruction where the bug happened. The reference model is written in a different style from the RTL and shares no code with it, so one misreading of the spec is less likely to pass in both.
 - The tests get tested too. The mutation script breaks the RTL on purpose and confirms the regression fails each time. With assertions off, the first run showed the testbench missing one bug (fetch continuing after a halt), so the testbench now also checks the PC at halt and catches all 27 on its own.
 - The pipeline resolves branches in EX and predicts not-taken. That reuses the existing forwarding paths, at a cost of 2 cycles per taken branch or jump. In `sort.c` that is about 25% of all cycles, so moving JAL to ID is the cheapest speedup left.
+- Memory talks to the pipeline through a ready/valid handshake. A fetch that is no longer wanted after a branch still runs to completion and its answer is dropped, so memory never needs a cancel signal.
 - Traps halt the core instead of jumping to a handler, because handlers need CSRs (Zicsr). The cause codes match the official mcause values so switching to real traps later won't change them.
 
 ## Quick start
@@ -32,6 +40,9 @@ make lint        # Verilator -Wall
 make test        # full regression on both cores
 make cpi         # cycles, CPI, stalls, redirects per program
 make bench       # memory benchmarks only, then the CPI report
+make dram        # CPI split at DRAM latency 10, 20 and 50, no cache
+make latency     # random memory delays, 100 seeds per program
+make sweep       # every cache and DRAM setup, writes benchmarks/results/ and the chart
 make coverage    # regression plus functional and code coverage reports in build/coverage/
 make waves T=hazards CORE=pipe   # VCD for one directed test or benchmark, open with gtkwave
 make synth       # Yosys logic synthesis of the core
@@ -46,16 +57,17 @@ On WSL2, keep the repo in the Linux filesystem (for example `~/coreforge`) rathe
 | Directory | Contents |
 |---|---|
 | `rtl/core/` | Both cores and their shared parts: decoder, immediate generator, register file, ALU, branch unit, load/store unit |
+| `rtl/mem/` | Instruction cache, data cache, memory arbiter |
 | `rtl/soc/` | Simulation SoC (either core): dual-port memory model and console register |
-| `verification/cocotb/` | Testbenches and the pytest regression |
+| `verification/cocotb/` | Testbenches, Python DRAM models and the pytest regression |
 | `verification/lib/` | Instruction encoder, random program generator, functional coverage model |
 | `verification/sva/` | SystemVerilog assertions, bound into the core |
 | `verification/programs/` | Directed assembly tests and C test programs |
-| `benchmarks/` | C programs that stress memory in known ways, for the memory system work |
+| `benchmarks/` | C programs that stress memory in known ways, and the sweep results |
 | `reference_model/` | Python RV32I instruction set simulator |
 | `firmware/` | C start-up code, linker script, bare-metal helpers |
 | `synthesis/` | Yosys scripts |
-| `scripts/` | Helpers: hex conversion, coverage merge, mutation check, ISS runner, CPI report |
+| `scripts/` | Helpers: hex conversion, coverage merge, mutation check, ISS runner, CPI report, cache sweep and chart |
 | `docs/` | Architecture, verification plan, status, results |
 
 ## Documentation
@@ -67,19 +79,22 @@ On WSL2, keep the repo in the Linux filesystem (for example `~/coreforge`) rathe
 
 ## Roadmap
 
-### Next: memory system
+### Memory system
 
-The goal is to measure how many cycles the pipeline loses waiting on memory. Today both IF and MEM read `cf_mem` combinationally, so memory never stalls the core.
+Done in simulation:
 
-- [x] Ready/valid handshake on the instruction and data ports, with the pipeline stalling IF or freezing the whole pipe while it waits, verified with random-latency memory
-- [ ] DRAM timing model in the cocotb testbench: fixed latency first (done), then row-buffer hits, misses and conflicts
-- [ ] 1 KB direct-mapped instruction cache, unit-tested against a Python reference cache
-- [ ] Direct-mapped data cache, write-through first, then write-back
-- [ ] Cycle, stall, hit and miss counters, with CPI split into hazard stalls, branch redirects, fetch stalls and data stalls on small C benchmarks
+- [x] Ready/valid handshake on the instruction and data ports, verified with random-latency memory
+- [x] DRAM timing model in the cocotb testbench: fixed latency, then row-buffer hits and conflicts (placeholder timings)
+- [x] 1 KB direct-mapped instruction cache, unit-tested against a Python reference cache
+- [x] Direct-mapped data cache, write-through and write-back
+- [x] Cycle, stall, hit and miss counters, with CPI split by cause on small C benchmarks
 
-The Python ISS stays the reference in lock-step the whole time, so the memory system can change timing but never results. Each new block gets its own planted bugs added to the mutation run.
+Next:
 
-### Later milestones
+- [ ] Caches that use block RAM, for the FPGA
+- [ ] Coverage bins for cache events
+
+### Milestones
 
 1. Single-cycle RV32I core (done in simulation)
 2. Five-stage pipeline with forwarding, stalls, and hazard detection (done in simulation)

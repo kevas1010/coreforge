@@ -2,17 +2,22 @@
 
 Every core-level test runs twice, once per core:
     [sc]   single-cycle core (milestone 1)
-    [pipe] five-stage pipelined core (milestone 2)
+    [pipe] five-stage pipelined core (milestone 2), zero-latency memory
+
+The pipeline runs again with caches and slower memory (BUILDS below):
+test_rtl_latency (cf_mem_resp), test_latency (random Python model) and
+test_dram (fixed-latency Python model). test_icache_unit and test_dcache_unit
+test the caches on their own.
 
     pytest verification/cocotb -v                   # full regression
     pytest verification/cocotb -k "pipe"            # pipelined core only
     pytest verification/cocotb -k "directed"        # just the directed tests
     pytest verification/cocotb -k "bench"           # just the memory benchmarks
     CF_RANDOM_SEEDS=500 pytest verification/cocotb -k random
+    CF_LATENCY_SEEDS=100 pytest verification/cocotb -k test_latency
+    CF_DRAM_LATENCIES=10,20,50 pytest verification/cocotb -k test_dram
     CF_NO_ASSERT=1 pytest verification/cocotb       # testbench checks only, SVA off
     CF_WAVES=1 pytest verification/cocotb -k "directed and mem and pipe"   # dump waves
-    pytest verification/cocotb -k latency           # pipeline with slow, random-latency memory
-    CF_LATENCY_SEEDS=100 pytest verification/cocotb -k latency
 
 Each program runs in its own simulator process (fresh memory, fresh state).
 Per-run artefacts go to build/sim/<core>/<test-name>/: sim log, coverage
@@ -21,6 +26,7 @@ JSON, cycle statistics, and dump.vcd when CF_WAVES=1.
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -43,7 +49,8 @@ NO_ASSERT = os.environ.get("CF_NO_ASSERT", "0") == "1"
 COVERAGE = os.environ.get("CF_CODE_COVERAGE", "0") == "1"
 RANDOM_SEEDS = int(os.environ.get("CF_RANDOM_SEEDS", "100"))
 RANDOM_LEN = int(os.environ.get("CF_RANDOM_LEN", "400"))
-LATENCY_SEEDS = int(os.environ.get("CF_LATENCY_SEEDS", "10"))
+LATENCY_SEEDS = int(os.environ.get("CF_LATENCY_SEEDS", "3"))
+DRAM_LATENCIES = [int(n) for n in os.environ.get("CF_DRAM_LATENCIES", "20").split(",")]
 
 # The simulator process imports the tb_*.py modules from this directory.
 os.environ["PYTHONPATH"] = os.pathsep.join(
@@ -52,7 +59,19 @@ os.environ["PYTHONPATH"] = os.pathsep.join(
 RTL = [ROOT / p for p in (ROOT / "scripts" / "rtl_files.txt").read_text().split()]
 SVA = [ROOT / "verification" / "sva" / "cf_core_sc_sva.sv",
        ROOT / "verification" / "sva" / "cf_core_pipe_sva.sv"]
-CORES = {"sc": 0, "pipe": 1}
+RTL_LATENCY = 3
+EXT = {"PIPELINED": 1, "EXT_MEM": 1}
+CACHES = {"PIPELINED": 1, "ICACHE_BYTES": 1024, "DCACHE_BYTES": 1024, "SHARED_PORT": 1}
+BUILDS = {  # cf_soc parameters
+    "sc": {"PIPELINED": 0},
+    "pipe": {"PIPELINED": 1},
+    "pipe_lat": {"PIPELINED": 1, "MEM_LATENCY": RTL_LATENCY},
+    "cached_lat": {**CACHES, "MEM_LATENCY": RTL_LATENCY},
+    "pipe_ext": EXT,
+    "icache_ext": {**EXT, "ICACHE_BYTES": 1024},
+    "cached_ext": {**CACHES, **EXT},
+    "wback_ext": {**CACHES, **EXT, "WRITE_BACK": 1},
+}
 
 
 def _build(toplevel: str, sources, build_dir: Path, parameters=None):
@@ -77,20 +96,16 @@ def _build(toplevel: str, sources, build_dir: Path, parameters=None):
 _RUNNERS: dict = {}
 
 
-def soc_build(core: str, mem_latency: int = 0):
-    """Build (once per session) the SoC for one core. The returned name is
-    also the directory under build/sim/ that its runs write to."""
-    name = core if mem_latency == 0 else f"{core}_lat{mem_latency}"
+def get_soc(name: str):
     if name not in _RUNNERS:
         build_dir = BUILD / "verilator_soc" / f"{name}_{'waves' if WAVES else 'nowaves'}{'_noassert' if NO_ASSERT else ''}"
-        _RUNNERS[name] = (name, _build("cf_soc", RTL + SVA, build_dir,
-                                       {"PIPELINED": CORES[core], "MEM_LATENCY": mem_latency}))
+        _RUNNERS[name] = (name, _build("cf_soc", RTL + SVA, build_dir, BUILDS[name]))
     return _RUNNERS[name]
 
 
-@pytest.fixture(scope="session", params=list(CORES))
+@pytest.fixture(scope="session", params=["sc", "pipe"])
 def soc_runner(request):
-    return soc_build(request.param)
+    return get_soc(request.param)
 
 
 @pytest.fixture(scope="session")
@@ -106,11 +121,9 @@ def write_hex(path: Path, words) -> Path:
 
 
 def run_program(core_runner, name: str, hex_path: Path, expect: str = "pass",
-                console: str | None = None, max_cycles: int = 200000,
-                jitter: int | None = None, sim_dir: str | None = None,
-                dram_latency: int | None = None):
+                console: str | None = None, max_cycles: int = 200000, mem: str = "rtl:0"):
     core, runner = core_runner
-    test_dir = SIM / (sim_dir or core) / name
+    test_dir = SIM / core / name
     test_dir.mkdir(parents=True, exist_ok=True)
     env = {
         "CF_HEX": str(hex_path),
@@ -118,14 +131,11 @@ def run_program(core_runner, name: str, hex_path: Path, expect: str = "pass",
         "CF_MAX_CYCLES": str(max_cycles),
         "CF_COV_OUT": str(test_dir / "func_cov.json"),
         "CF_STATS_OUT": str(test_dir / "stats.json"),
-        "CF_CORE": core,
+        "CF_SOC": json.dumps(BUILDS[core]),
+        "CF_MEM": mem,
     }
     if console:
         env["CF_CONSOLE"] = console
-    if jitter is not None:
-        env["CF_MEM_JITTER"] = str(jitter)
-    if dram_latency is not None:
-        env["CF_DRAM_LATENCY"] = str(dram_latency)
     results = runner.test(
         hdl_toplevel="cf_soc",
         test_module="tb_core",
@@ -151,7 +161,7 @@ def _check_results(results_xml):
 # ---------------------------------------------------------------------------
 # Directed programs (assembled by GCC from verification/programs/)
 # ---------------------------------------------------------------------------
-DIRECTED = ["alu", "branch", "jump", "mem", "upper", "hazards"]
+DIRECTED = ["alu", "branch", "jump", "mem", "upper", "hazards", "memwait"]
 
 
 @pytest.mark.parametrize("name", DIRECTED)
@@ -253,71 +263,88 @@ def test_random_misaligned(soc_runner, seed):
 
 
 # ---------------------------------------------------------------------------
-# Slow memory (pipeline only). Memory latency changes when instructions
-# retire, never what they do, so every program must still match the reference
-# model in lock-step. These runs write to build/sim/pipe_jitter/ and
-# build/sim/pipe_lat3/, so `make cpi` keeps reporting the zero-latency numbers.
+# The pipeline with slower memory, with and without caches
 # ---------------------------------------------------------------------------
-LATENCY_PROGRAMS = DIRECTED + ["sort"]
+C_PROGRAMS = ["sort"] + BENCHMARKS
+EXT_BUILDS = ["pipe_ext", "icache_ext", "cached_ext", "wback_ext"]
 
 
-@pytest.mark.parametrize("seed", range(LATENCY_SEEDS))
-@pytest.mark.parametrize("name", LATENCY_PROGRAMS)
-def test_latency_program(programs, name, seed):
-    run_program(soc_build("pipe"), f"{name}_seed{seed}", programs / f"{name}.hex",
-                jitter=seed, sim_dir="pipe_jitter")
+@pytest.mark.parametrize("build", ["pipe_lat", "cached_lat"])
+@pytest.mark.parametrize("name", DIRECTED + C_PROGRAMS)
+def test_rtl_latency(programs, name, build):
+    run_program(get_soc(build), name, programs / f"{name}.hex",
+                max_cycles=1_000_000, mem=f"rtl:{RTL_LATENCY}")
 
 
-@pytest.mark.parametrize("seed", range(3 * LATENCY_SEEDS))
-def test_latency_random(seed):
-    words = generate(seed, RANDOM_LEN)
-    hex_path = write_hex(BUILD / "random_programs" / f"seed{seed}.hex", words)
-    run_program(soc_build("pipe"), f"random_seed{seed}", hex_path, expect="halt",
-                jitter=1000 + seed, sim_dir="pipe_jitter")
+# matmul runs about 100,000 instructions per seed and has no memory pattern the
+# others lack, so it gets a tenth of the seeds.
+@pytest.mark.parametrize("build", EXT_BUILDS)
+@pytest.mark.parametrize("name", DIRECTED + C_PROGRAMS)
+def test_latency(programs, name, build):
+    seeds = max(1, LATENCY_SEEDS // 10) if name == "matmul" else LATENCY_SEEDS
+    run_program(get_soc(build), f"random_{name}", programs / f"{name}.hex",
+                max_cycles=2_000_000, mem=f"random:0:{seeds}")
 
 
+@pytest.mark.parametrize("build", EXT_BUILDS)
+@pytest.mark.parametrize("seed", range(20))
+def test_latency_random_program(seed, build):
+    hex_path = write_hex(BUILD / "random_programs" / f"lat_seed{seed}.hex",
+                         generate(seed, RANDOM_LEN, misaligned=seed % 4 == 0))
+    run_program(get_soc(build), f"random_seed{seed}", hex_path, expect="any",
+                mem=f"random:{seed * 1000}:{LATENCY_SEEDS}")
+
+
+@pytest.mark.parametrize("build", ["pipe_ext", "cached_ext"])
 @pytest.mark.parametrize("name", list(TRAPS))
-def test_latency_trap(name):
-    run_program(soc_build("pipe"), f"trap_{name}", trap_hex(name), expect=f"trap:{TRAPS[name][1]}",
-                jitter=2000 + list(TRAPS).index(name), sim_dir="pipe_jitter")
+def test_latency_trap(name, build):
+    run_program(get_soc(build), f"random_trap_{name}", trap_hex(name),
+                expect=f"trap:{TRAPS[name][1]}", mem=f"random:0:{LATENCY_SEEDS}")
 
 
-@pytest.mark.parametrize("name", BENCHMARKS)
-def test_latency_bench(programs, name):
-    run_program(soc_build("pipe"), f"bench_{name}", programs / f"{name}.hex",
-                console=f"{name} ok, checksum=0x", jitter=3000, sim_dir="pipe_jitter",
-                max_cycles=5_000_000)
-
-
-@pytest.mark.parametrize("name", LATENCY_PROGRAMS)
-def test_latency_fixed3(programs, name):
-    # The SystemVerilog responder on its own, at a fixed 3-cycle latency.
-    run_program(soc_build("pipe", mem_latency=3), name, programs / f"{name}.hex")
-
-
-# ---------------------------------------------------------------------------
-# Fixed-latency DRAM timing model in front of the pipeline (DramModel in
-# tb_core.py). The directed and C programs run at 20 cycles in every
-# regression. The benchmark sweep is long, so it only runs with
-# CF_DRAM_SWEEP=1 (`make dram`), and writes to build/sim/pipe_dram<L>/.
-# ---------------------------------------------------------------------------
-DRAM_SWEEP = os.environ.get("CF_DRAM_SWEEP", "0") == "1"
-DRAM_LATENCIES = [int(x) for x in os.environ.get("CF_DRAM_LATENCIES", "10,20,50").split(",")]
-
-
-@pytest.mark.parametrize("name", LATENCY_PROGRAMS)
-def test_dram_program(programs, name):
-    run_program(soc_build("pipe"), name, programs / f"{name}.hex",
-                dram_latency=20, sim_dir="pipe_dram20", max_cycles=1_000_000)
-
-
-@pytest.mark.skipif(not DRAM_SWEEP, reason="long; run with CF_DRAM_SWEEP=1 or make dram")
-@pytest.mark.parametrize("name", BENCHMARKS)
 @pytest.mark.parametrize("latency", DRAM_LATENCIES)
-def test_dram_sweep(programs, latency, name):
-    run_program(soc_build("pipe"), f"bench_{name}", programs / f"{name}.hex",
-                console=f"{name} ok, checksum=0x", dram_latency=latency,
-                sim_dir=f"pipe_dram{latency}", max_cycles=20_000_000)
+@pytest.mark.parametrize("name", DIRECTED + C_PROGRAMS)
+def test_dram(programs, name, latency):
+    run_program(get_soc("pipe_ext"), f"dram{latency}_{name}", programs / f"{name}.hex",
+                max_cycles=20_000_000, mem=f"dram:{latency}")
+
+
+# Both caches in front of DRAM with row buffers.
+@pytest.mark.parametrize("build", ["cached_ext", "wback_ext"])
+@pytest.mark.parametrize("name", C_PROGRAMS)
+def test_dram_rows(programs, name, build):
+    run_program(get_soc(build), f"rows_{name}", programs / f"{name}.hex", max_cycles=20_000_000, mem="rows")
+
+
+# ---------------------------------------------------------------------------
+# Cache unit tests
+# ---------------------------------------------------------------------------
+def run_cache_unit(module: str, size: int, line: int, write_back: int = 0):
+    params = {"BYTES": size, "LINE_BYTES": line}
+    if module == "dcache":
+        params["WRITE_BACK"] = write_back
+    name = f"{module}_{size}_{line}{'_wb' if write_back else ''}"
+    runner = _build(f"cf_{module}", [ROOT / f"rtl/mem/cf_{module}.sv"], BUILD / "verilator_cache" / name, params)
+    test_dir = SIM / "cache_unit" / name
+    test_dir.mkdir(parents=True, exist_ok=True)
+    _check_results(runner.test(
+        hdl_toplevel=f"cf_{module}", test_module=f"tb_{module}", test_dir=str(test_dir), waves=WAVES,
+        test_args=["+verilator+rand+reset+2", "+verilator+seed+1"],
+        extra_env={"CF_CACHE_BYTES": str(size), "CF_LINE_BYTES": str(line), "CF_WRITE_BACK": str(write_back)}))
+
+
+GEOMETRIES = [(1024, 16), (256, 8), (512, 32)]
+
+
+@pytest.mark.parametrize("size,line", GEOMETRIES)
+def test_icache_unit(size, line):
+    run_cache_unit("icache", size, line)
+
+
+@pytest.mark.parametrize("write_back", [0, 1])
+@pytest.mark.parametrize("size,line", GEOMETRIES)
+def test_dcache_unit(size, line, write_back):
+    run_cache_unit("dcache", size, line, write_back)
 
 
 # ---------------------------------------------------------------------------

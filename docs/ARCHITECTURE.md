@@ -1,6 +1,6 @@
 # CoreForge architecture
 
-This document covers milestone 1, the single-cycle RV32I core (`cf_core_sc`), and milestone 2, the five-stage pipelined core (`cf_core_pipe`). Both implement the same ISA, share the decoder, immediate generator, register file, ALU, branch unit and LSU, and plug into the same SoC (`cf_soc`, selected with the `PIPELINED` parameter). The single-cycle sections come first because the pipeline section builds on them. Everything below describes the RTL as it exists in `rtl/`.
+This document covers milestone 1, the single-cycle RV32I core (`cf_core_sc`), and milestone 2, the five-stage pipelined core (`cf_core_pipe`). Both implement the same ISA, share the decoder, immediate generator, register file, ALU, branch unit and LSU, and plug into the same SoC (`cf_soc`, selected with the `PIPELINED` parameter). The single-cycle sections come first because the pipeline section builds on them. The memory system (memory ports, caches, DRAM models) comes after the pipeline and only applies to `cf_core_pipe`. Everything below describes the RTL as it exists in `rtl/`.
 
 Primary reference: The RISC-V Instruction Set Manual, Volume I: Unprivileged ISA, chapter 2 (RV32I Base Integer Instruction Set) and the "RV32/64G Instruction Set Listings" table near the end of the manual. Trap cause numbers come from Volume II (Privileged Architecture), table "Machine cause register (mcause) values". Section numbers drift between manual releases, so look up the chapter titles if a number does not match your copy.
 
@@ -70,8 +70,12 @@ Not implemented yet: Zicsr (CSR instructions), Zifencei (FENCE.I), M-mode trap e
 | `rtl/core/cf_lsu.sv` | Byte enables, store lane replication, load extraction and extension, alignment check |
 | `rtl/core/cf_core_sc.sv` | Top of the core: wiring, next-PC, trap logic, retirement trace |
 | `rtl/soc/cf_mem.sv` | Simulation memory, one array with an instruction port and a data port |
+| `rtl/soc/cf_mem_resp.sv` | Ready/valid front end for one `cf_mem` port, with a `LATENCY` parameter |
+| `rtl/mem/cf_icache.sv` | Direct-mapped instruction cache |
+| `rtl/mem/cf_dcache.sv` | Direct-mapped data cache, write-through or write-back |
+| `rtl/mem/cf_mem_arbiter.sv` | Shares one memory port between both sides |
 | `rtl/core/cf_core_pipe.sv` | Five-stage pipelined core: stage registers, forwarding, hazard unit |
-| `rtl/soc/cf_soc.sv` | Either core plus memory plus console, address decode, bus sanity checks |
+| `rtl/soc/cf_soc.sv` | Either core plus caches, memory and console, address decode, bus sanity checks |
 
 ## How one instruction executes
 
@@ -194,10 +198,10 @@ Each arrow between stages is a pipeline register (`if_id`, `id_ex`, `ex_mem`, `m
 
 | Stage | Work |
 |---|---|
-| IF | Fetch request at `pc` through the instruction port's handshake. When the instruction comes back it is latched into `if_id` with its PC. |
+| IF | Requests the instruction at `pc`. When it arrives it is latched into `if_id` with its PC. |
 | ID | Decoder and immediate generator (the same modules as milestone 1). Register file read, with a bypass from WB. Works out whether the instruction really reads rs1 and rs2 (`uses_rs1`, `uses_rs2`). |
 | EX | Forwarding muxes, ALU, branch comparator, branch/jump target, next PC, and every trap check. Redirects fetch on a taken branch or jump. |
-| MEM | One data request per load or store through the LSU and the data port's handshake. The instruction leaves MEM when the response comes back. |
+| MEM | Data memory access through the LSU. The instruction stays here until memory responds, for stores as well as loads. |
 | WB | Register file write, retirement trace (`ret_*`), and halt. |
 
 ### Data hazards
@@ -231,7 +235,127 @@ This makes traps precise: every older instruction has completed, and no younger 
 
 ### Cost of each cycle lost
 
-On a program that halts normally, the pipelined core takes `instructions + 4 + stalls + 2 x redirects` cycles. The 4 is the time to fill the pipeline before the first instruction reaches WB. This formula matches every measured program in RESULTS.md.
+On a program that halts normally, the pipelined core takes
+
+`instructions + 4 + load-use stalls + 2 x redirects + fetch stall cycles + data stall cycles`
+
+The 4 is the time to fill the pipeline before the first instruction reaches WB. The testbench checks this formula at the end of every run that halts normally, so a wrong counter fails the test.
+
+The core reports each kind of lost cycle on its own output:
+
+| Output | High when |
+|---|---|
+| `stall_load_use` | A load-use bubble enters EX |
+| `flush_redirect` | A taken branch or jump leaves EX (2 cycles each) |
+| `stall_data` | The pipe is frozen waiting for a load or store |
+| `stall_fetch` | A bubble that IF left behind while waiting for a fetch moves from ID to EX |
+
+`stall_fetch` counts the bubble one stage after IF creates it. With slow memory, IF/ID is usually already empty when a branch redirects, and the redirect would have cleared that slot anyway. Counting in IF would charge the same cycle to both the fetch and the redirect. The same goes for bubbles behind the final ECALL. When both ports are waiting, the cycle is a data stall, because the frozen pipe could not have taken the instruction.
+
+### Memory ports and waiting
+
+Each port has a request side and a response side:
+
+```
+imem: req_valid, req_ready, req_addr                          resp_valid, resp_rdata
+dmem: req_valid, req_ready, req_addr, req_we, req_be, req_wdata   resp_valid, resp_rdata
+```
+
+- A request is accepted in a cycle where `req_valid && req_ready`. Until then the core holds it unchanged.
+- The response comes in the same cycle as the acceptance or in any later one. Same-cycle responses are what keep zero-latency memory at its old cycle counts.
+- Each port has at most one request outstanding.
+- Stores get a response too, and wait for it.
+- `req_valid` and the request fields depend only on registers, never on `req_ready` or `resp_valid`, so memory can answer combinationally without a loop.
+
+| Situation | What the pipeline does |
+|---|---|
+| IF waiting | PC holds and `if_id` takes a bubble each cycle. ID, EX, MEM and WB keep moving. |
+| MEM waiting (`mem_wait`) | PC, `if_id`, `id_ex` and `ex_mem` freeze and `mem_wb` takes a bubble, so nothing retires or writes a register. |
+| Both waiting | The MEM wait wins. The fetch can still finish: its instruction goes into a one-entry buffer (`ibuf`) until ID can take it. |
+| Load-use stall during a MEM wait | Everything is frozen anyway. The stall takes effect, and is counted, in the cycle MEM finishes. |
+| Forwarding during a MEM wait | The instruction in WB retires in the first cycle of the wait. If EX was forwarding from it, `id_ex` captures the value then, since MEM/WB is empty afterwards. |
+
+#### Redirect or halt while a fetch is unfinished
+
+The rule: the old fetch runs to completion, its response is thrown away, and only then is the next fetch sent.
+
+The PC moves to the target right away. If the fetch has not been answered by the end of that cycle, `if_kill` is set and `if_kill_addr` keeps the old address, so a request that has not been accepted yet does not change under the memory. The response that arrives while `if_kill` is set is dropped. Dropping the request instead would save cycles, but it needs a way to cancel, or tags to tell an old response from a new one.
+
+A halt or trap works the same way. `fetch_stop` blocks new requests, and a fetch already under way finishes and is dropped. This can happen after the core has halted.
+
+#### Which memory answers
+
+The single-cycle core cannot wait, so `PIPELINED=0` stays wired straight to `cf_mem`. For the pipeline, `cf_soc` has two choices:
+
+- `EXT_MEM=0`: `cf_mem` behind two `cf_mem_resp` instances, one per port, with a fixed `MEM_LATENCY` (default 0). This needs no Python.
+- `EXT_MEM=1`: the `ext_*` ports of `cf_soc`, answered by a Python model in the testbench (`verification/cocotb/dram_model.py`).
+
+The console and unmapped addresses never reach either one. `cf_soc` answers them in the same cycle.
+
+### Caches
+
+The path from the pipeline to memory is built from parameters of `cf_soc`:
+
+```
+ imem port --> cf_icache --------------------+
+               (ICACHE_BYTES)                |
+                                             +--> cf_mem_arbiter --> memory
+ dmem port --> RAM? --> cf_dcache -----------+    (SHARED_PORT)
+                |       (DCACHE_BYTES, WRITE_BACK)
+                +-----> console, never cached
+```
+
+A size of 0 leaves the cache out. With `SHARED_PORT=0` each side gets its own memory port.
+
+Both caches are direct-mapped, 1 KB with 16-byte lines unless a parameter says otherwise:
+
+| Bits | Field |
+|---|---|
+| [31:10] | Tag |
+| [9:4] | Index, 64 lines |
+| [3:2] | Word in the line |
+| [1:0] | Byte, handled by the byte enables |
+
+A hit answers in the same cycle, so a cache that always hits gives the same cycle counts as zero-latency memory. On a miss the cache keeps `req_ready` low. The pipeline then holds its request unchanged, so the cache needs no copy of the address, mask or data. The refill reads the whole line in one burst, sets the valid bit with the last word, and the held request hits in the next cycle.
+
+| Access | Write-through (`WRITE_BACK=0`) | Write-back (`WRITE_BACK=1`) |
+|---|---|---|
+| Load hit | Same cycle | Same cycle |
+| Load miss | Refill the line | Write the old line back if it is dirty, then refill |
+| Store hit | Write one word to memory and update the line | Update the line, mark it dirty |
+| Store miss | Write one word to memory, line not loaded | Same as a load miss, then a store hit |
+
+With a memory latency of L and W words per line, a refill costs L + W cycles, a write-through store L, and a dirty eviction another L + W. There is no write buffer.
+
+#### Bursts
+
+Memory requests carry `req_len`, the number of words minus one. A read gets one `resp_valid` per word, the first L cycles after acceptance and the rest in the cycles after it. A burst write sends word k in the k-th cycle after acceptance and gets one response at the end.
+
+#### Arbiter
+
+`cf_mem_arbiter` passes one request at a time. Data goes first when both sides ask, since a waiting load holds up the whole pipe. The pipeline has at most one data access per instruction and cannot start another without fetching, so instruction fetches cannot starve. A request that memory has seen stays selected until it is accepted, even if a data request shows up in the meantime.
+
+#### FENCE and stale instructions
+
+FENCE stays a no-op. The pipeline finishes each load or store before the next one starts, there is one hart, and nothing else reads memory, so no other observer can see accesses out of order.
+
+The instruction cache does not watch stores. A program that writes over its own code can run the old instructions, and FENCE.I, which is how RISC-V software asks for that to be fixed, is still an illegal instruction here. None of the test programs modify code. In write-back mode, memory is also out of date until dirty lines are evicted; the testbench flushes them itself before it compares memory at the end of a run.
+
+### DRAM models
+
+Both models are in `verification/cocotb/dram_model.py` and handle one request at a time across both ports. They accept a request when idle and can take the next one the cycle after the last response.
+
+`FixedDram` answers L cycles after acceptance. If both ports ask at once, data goes first. A data request that arrives while a fetch is in progress waits for it.
+
+`RowDram` adds the row buffer. It has four banks with 1 KB rows (column in address bits [9:0], bank in [11:10], row above that) and leaves the last row used in each bank open:
+
+| Access | Steps | Cycles |
+|---|---|---:|
+| Row hit | controller 5, tCAS 10 | 15 |
+| Bank has no open row | controller 5, tRCD 10, tCAS 10 | 25 |
+| Another row is open (conflict) | controller 5, tRP 10, tRCD 10, tCAS 10 | 35 |
+
+These timings are placeholders in core cycles. They have the right shape and are not from a datasheet. Refresh and overlapping banks are not modelled.
 
 ### Pipeline design decisions
 
@@ -247,9 +371,9 @@ Simplest correct choice. Loops pay 2 cycles on every taken backward branch. A st
 
 Every exception and the halt instructions go through one flush path in one stage, so there is only one ordering rule to get right. The cost is that an illegal instruction found in ID waits one cycle before it takes effect, which does not matter for correctness.
 
-#### Same memory model as milestone 1
+#### Combinational memory by default
 
-When the pipeline was first built, fetch and the MEM stage both read the memory combinationally. This kept the two cores directly comparable and let the whole testbench be reused unchanged. The ready/valid ports below replaced that for the pipeline; at zero latency they give exactly the same cycle counts. The memory is still not BRAM-friendly. The natural FPGA fix for a pipeline is synchronous memory: present the address one stage early (the PC for IF, the address at the end of EX for MEM) so the data arrives in the right stage. That is planned for the FPGA milestone.
+With the default zero latency, fetch and the MEM stage both get their data in the cycle they ask. This keeps the two cores directly comparable. It is still not BRAM-friendly. The natural FPGA fix for a pipeline is synchronous memory: present the address one stage early (the PC for IF, the address at the end of EX for MEM) so the data arrives in the right stage. That is planned for the FPGA milestone.
 
 #### `uses_rs1` and `uses_rs2` computed in ID
 
@@ -259,68 +383,6 @@ Without them the hazard unit would stall on false dependencies (U-type and J-typ
 
 The trace comes from MEM/WB, so it describes instructions in program order exactly as the single-cycle core does, just later. The testbench skips cycles with no retirement and compares the rest against the reference model. That is why the same lock-step test, the same programs, and the same coverage model work on both cores.
 
-## Memory handshake (pipeline only)
-
-The pipeline's instruction and data ports use a ready/valid handshake, so memory can take any number of cycles. This is what a cache or DRAM model needs. The single-cycle core keeps its direct combinational connection to `cf_mem` and stays the known-good baseline.
-
-```
-imem: req_valid, req_ready, addr                                   resp_valid, resp_ready, rdata
-dmem: req_valid, req_ready, addr, we, be[3:0], wdata               resp_valid, resp_ready, rdata
-```
-
-Rules, checked by assertions in `cf_core_pipe_sva.sv`:
-
-- A request is accepted on a cycle with `req_valid && req_ready`. A response is taken on a cycle with `resp_valid && resp_ready`.
-- Once `req_valid` is high, it and the request fields stay unchanged until the request is accepted.
-- Each port has at most one request outstanding. The response can come in the same cycle the request is accepted (zero latency) or any number of cycles later.
-- Read data is only meaningful while `resp_valid` is high. The simulation responder drives `0xDEADBEEF` at all other times, so using data early fails loudly.
-
-The response side has a `resp_ready` as well. The data port always takes its response at once. The instruction port may not be able to: if a data wait or a load-use stall starts while a fetch is outstanding, IF/ID can't take the instruction yet, and the responder holds it until it can. Without `resp_ready`, IF would need its own one-instruction buffer.
-
-### What each stage does while waiting
-
-| Situation | What happens |
-|---|---|
-| Fetch outstanding | `pc` holds and IF/ID gets a bubble each cycle. ID, EX, MEM and WB keep going, so older instructions finish. |
-| Load or store waiting in MEM | `pc`, IF/ID, ID/EX and EX/MEM freeze, and MEM/WB gets a bubble, so nothing writes the register file or retires. The request was sent once (`d_pending`), so a store is never repeated. |
-| Both at once | The MEM wait wins: the whole pipeline above WB freezes. |
-| Redirect or stop while a fetch is outstanding | The fetch still completes, and its instruction is thrown away (`f_discard`). Then fetch starts at the new PC. Cancelling a request that memory has already accepted would need a cancel signal on the interface, so this is the simplest correct rule. |
-| Halt or trap | `fetch_stop` stops new fetch requests. A fetch already outstanding completes and is thrown away. |
-
-A new fetch only starts on a cycle where IF/ID could take the instruction. With zero-latency memory the response then comes back in the same cycle, which is why the zero-latency cycle counts match the old combinational memory exactly.
-
-### Forwarding into a frozen EX
-
-When MEM starts waiting, the instruction in WB still finishes that cycle, and the instruction in EX may be using its value through MEM/WB forwarding. From the next cycle WB holds a bubble, so that forwarding path is gone, but EX is still frozen. To keep the value, EX copies its forwarded operands back into ID/EX on every frozen cycle. A load in MEM can never be the source here: the load-use stall guarantees the instruction that needs it is still in ID.
-
-### Counting cycles
-
-Every cycle the pipeline loses has exactly one cause, and each cause has a strobe on the core:
-
-| Strobe | Counts | Cost |
-|---|---|---|
-| `stall_load_use` | a load-use stall, on a cycle where the pipeline moves | 1 cycle |
-| `flush_redirect` | a taken branch or jump, on a cycle where the pipeline moves | 2 cycles |
-| `stall_fetch` | a bubble that IF made while waiting for an instruction, when it moves into EX | 1 cycle |
-| `stall_mem` | every cycle MEM waits for a load or store | 1 cycle |
-
-So on a program that halts normally:
-
-```
-cycles = instructions + 4 + load-use stalls + 2 x redirects + fetch stall cycles + data stall cycles
-```
-
-The testbench checks this on every pipeline run, with any memory latency. Two details keep it exact. A fetch bubble is counted when it moves into EX, not when IF makes it, because a redirect or a halt can throw it away first, and then it costs nothing. And the first two strobes only count on cycles where the pipeline moves, so a stall or redirect that sits in a frozen pipeline is counted once. An assertion checks that at most one of `stall_load_use`, `stall_fetch` and `stall_mem` fires in any cycle.
-
-### DRAM timing model
-
-`DramModel` in `verification/cocotb/tb_core.py` sits in front of both pipeline ports through the responders' `resp_en` inputs:
-
-- One channel serves one request at a time, in the order requests were accepted. Each takes a fixed number of cycles (`CF_DRAM_LATENCY`) from when the channel starts on it.
-- When a fetch and a load or store are accepted in the same cycle, the data request goes first and the fetch waits behind it.
-- Console accesses don't go to DRAM. They answer on the next cycle.
-- The model only decides when each response goes out. The data still comes from `cf_mem`, read when the request was accepted, so there is one copy of memory, and the reference model stays the only judge of correct results. A row-buffer model can replace the fixed latency later without touching the RTL.
-
 ## Open decisions
 
 These are choices I still have to make:
@@ -329,13 +391,16 @@ These are choices I still have to make:
 2. FPGA memory: put only the pipelined core on an FPGA, or adapt the single-cycle core to synchronous-read memory.
 3. Register-file reset: keep it for deterministic simulation, or remove it so the register file can map to LUT RAM. `make synth` both ways will show the difference.
 4. JAL in ID: JAL needs no register, so it can redirect one stage earlier with no new forwarding. `make cpi` before and after will show the gain; `sort.c` has 145 redirects.
-5. Which FPGA board to target, based on what Purdue labs have and what the open-source flow (Yosys and nextpnr) supports.
+5. Write buffer: a write-through store waits the full memory latency. A small buffer would hide most of that, at the cost of checking it on every load.
+6. Which FPGA board to target, based on what Purdue labs have and what the open-source flow (Yosys and nextpnr) supports.
 
 ## Known limitations
 
 - No CSRs, no trap handler, no interrupts.
-- FENCE is a no-op. That is correct for this single in-order hart with no caches, but will need revisiting if a cache or DMA engine is added.
+- FENCE is a no-op and FENCE.I is illegal, so self-modifying code does not work with the instruction cache on (see FENCE and stale instructions).
 - The memory model is simulation-only (combinational read).
 - Unmapped accesses are flagged in simulation only. Hardware would need a bus error response.
+- The caches read their arrays combinationally, like `cf_mem`, so they do not map to block RAM yet.
+- Caches are direct-mapped only, block on every miss, and have no write buffer.
 - No performance counters yet (cycle, instret) visible to software. The testbench counts cycles, stalls and redirects from outside. Counters for software are planned for the benchmarking milestone.
 - The pipeline has no branch prediction, and branches and jumps resolve in EX (2-cycle penalty).

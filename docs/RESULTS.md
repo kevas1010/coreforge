@@ -2,6 +2,196 @@
 
 Every number here came from a command that was actually run, with the tool versions listed. If you rerun something and get a different number, replace the entry and note the date and machine. Anything not measured yet is in the "Not measured" section at the bottom, not here.
 
+## Memory system: caches and DRAM (2026-12-26)
+
+The pipeline now waits for memory, and memory can be a fixed-latency or a row-buffer DRAM model, behind an optional instruction cache and data cache. Run in a Linux cloud container (Ubuntu 24.04): Verilator 5.020, riscv64-unknown-elf-gcc 13.2.0, cocotb 1.9.2, Python 3.13. All of it is simulation.
+
+This replaces the handshake and the DRAM model in the "Fixed-latency DRAM" and "Ready/valid memory ports" sections below, because the caches need burst reads and writes, which the earlier versions did not have. The regression and mutation numbers are from 2026-12-26, after the merge with `main`. The sweep, the `make dram` table, `make latency` and synthesis are from 2026-12-25 (`4c8a2df`). The RTL, the DRAM models and the benchmarks have not changed since then.
+
+The row-buffer timings (15, 25 and 35 cycles) are placeholders in core cycles, not datasheet values. They show how the access pattern matters. They do not predict any real part.
+
+### Where the cycles go
+
+Fixed DRAM latency of 20 cycles, 1 KB direct-mapped caches, 16-byte lines, one shared memory port (`make sweep`, all 120 runs in [sweep.csv](../benchmarks/results/sweep.csv)). The last four columns add up to the CPI. Base includes load-use stalls, which never pass 0.002.
+
+![CPI split per benchmark](images/cpi_split.svg)
+
+| Program | Cache | Cycles | CPI | Base | Redirects | Fetch stalls | Data stalls |
+|---|---|---:|---:|---:|---:|---:|---:|
+| seq_sum | none | 779,545 | 31.47 | 1.00 | 0.50 | 20.25 | 9.72 |
+| seq_sum | I-cache | 161,077 | 6.50 | 1.00 | 0.50 | 0.01 | 4.99 |
+| seq_sum | I + D, write-through | 103,305 | 4.17 | 1.00 | 0.50 | 0.02 | 2.66 |
+| seq_sum | I + D, write-back | 87,017 | 3.51 | 1.00 | 0.50 | 0.02 | 2.00 |
+| stride | none | 898,090 | 32.24 | 1.00 | 0.46 | 18.91 | 11.87 |
+| stride | I-cache | 210,732 | 7.56 | 1.00 | 0.46 | 0.01 | 6.09 |
+| stride | I + D, write-through | 219,418 | 7.88 | 1.00 | 0.46 | 0.01 | 6.40 |
+| stride | I + D, write-back | 193,762 | 6.95 | 1.00 | 0.46 | 0.01 | 5.48 |
+| ptr_chase | none | 694,348 | 31.57 | 1.00 | 0.40 | 18.31 | 11.86 |
+| ptr_chase | I-cache | 165,046 | 7.50 | 1.00 | 0.40 | 0.02 | 6.09 |
+| ptr_chase | I + D, write-through | 131,689 | 5.99 | 1.00 | 0.40 | 0.02 | 4.57 |
+| ptr_chase | I + D, write-back | 116,585 | 5.30 | 1.00 | 0.40 | 0.02 | 3.88 |
+| matmul | none | 2,855,458 | 27.42 | 1.00 | 0.42 | 22.24 | 3.76 |
+| matmul | I-cache | 349,410 | 3.35 | 1.00 | 0.42 | 0.01 | 1.93 |
+| matmul | I + D, write-through | 200,289 | 1.92 | 1.00 | 0.42 | 0.01 | 0.50 |
+| matmul | I + D, write-back | 216,071 | 2.07 | 1.00 | 0.42 | 0.01 | 0.65 |
+| small_loop | none | 779,587 | 23.65 | 1.00 | 0.25 | 22.36 | 0.04 |
+| small_loop | I-cache | 42,307 | 1.28 | 1.00 | 0.25 | 0.01 | 0.02 |
+| small_loop | I + D, write-through | 41,702 | 1.27 | 1.00 | 0.25 | 0.01 | 0.00 |
+| small_loop | I + D, write-back | 41,702 | 1.27 | 1.00 | 0.25 | 0.01 | 0.00 |
+| big_loop | none | 523,387 | 21.08 | 1.00 | 0.01 | 20.02 | 0.05 |
+| big_loop | I-cache | 174,223 | 7.02 | 1.00 | 0.01 | 5.98 | 0.03 |
+| big_loop | I + D, write-through | 173,659 | 6.99 | 1.00 | 0.01 | 5.98 | 0.00 |
+| big_loop | I + D, write-back | 173,659 | 6.99 | 1.00 | 0.01 | 5.98 | 0.00 |
+
+- Without a cache, fetch stalls are the largest part of every program, because every instruction pays the full latency.
+- The instruction cache removes them for every program except big_loop. Its 3 KB loop body runs in order through a 1 KB cache, so each line is gone again before the next trip.
+- All six together take 6,530,415 cycles without caches and 870,062 with both, 7.5 times fewer. Write-back brings that to 828,796.
+- The data cache makes stride slower (7.88 against 7.56 with the instruction cache alone). Each load uses one word of a line and pays for four.
+- stride and seq_sum also spend many of their data stalls in the start-up code, which clears `.bss` one word at a time: 4,096 of stride's 6,144 stores.
+
+### CPI against DRAM latency, no cache
+
+`make dram`. CPI, and the fetch and data parts of it.
+
+| Program | L=10 | fetch | data | L=20 | fetch | data | L=50 | fetch | data |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| seq_sum | 16.48 | 10.25 | 4.74 | 31.47 | 20.25 | 9.72 | 76.42 | 50.25 | 24.68 |
+| stride | 16.89 | 9.64 | 5.78 | 32.24 | 18.91 | 11.87 | 78.29 | 46.70 | 30.13 |
+| ptr_chase | 16.54 | 9.36 | 5.78 | 31.57 | 18.31 | 11.86 | 76.68 | 45.17 | 30.11 |
+| matmul | 14.36 | 11.11 | 1.83 | 27.42 | 22.24 | 3.76 | 66.58 | 55.62 | 9.54 |
+| small_loop | 12.39 | 11.12 | 0.02 | 23.65 | 22.36 | 0.04 | 57.44 | 56.09 | 0.11 |
+| big_loop | 11.04 | 10.01 | 0.03 | 21.08 | 20.02 | 0.05 | 51.20 | 50.06 | 0.13 |
+
+The earlier DRAM model gave slightly lower counts, for example 773,370 cycles for seq_sum at L=20 against 779,545 here. On all six benchmarks at L=20 the difference is exactly one cycle per load or store that goes to RAM. A data access nearly always waits for a fetch to finish. The earlier model started it in the cycle the fetch finished, and this one starts it a cycle later. Fetch stalls are the same in both.
+
+### Cache size and line size
+
+CPI at fixed latency 20, both caches the same size, write-through.
+
+| Program | 256 B | 512 B | 1 KB | 2 KB | 4 KB |
+|---|---:|---:|---:|---:|---:|
+| seq_sum | 4.17 | 4.17 | 4.17 | 4.17 | 3.43 |
+| stride | 7.88 | 7.88 | 7.88 | 7.88 | 7.88 |
+| ptr_chase | 5.99 | 5.99 | 5.99 | 5.99 | 5.99 |
+| matmul | 4.83 | 2.79 | 1.92 | 1.77 | 1.77 |
+| small_loop | 1.27 | 1.27 | 1.27 | 1.27 | 1.27 |
+| big_loop | 6.99 | 6.99 | 6.99 | 5.11 | 1.21 |
+| all six | 4.96 | 4.06 | 3.68 | 3.41 | 2.93 |
+
+| Program | 8-byte lines | 16-byte lines | 32-byte lines |
+|---|---:|---:|---:|
+| seq_sum | 5.01 | 4.17 | 3.75 |
+| stride | 7.72 | 7.88 | 8.20 |
+| ptr_chase | 7.87 | 5.99 | 6.35 |
+| matmul | 1.95 | 1.92 | 1.96 |
+| small_loop | 1.28 | 1.27 | 1.26 |
+| big_loop | 11.98 | 6.99 | 4.52 |
+| all six | 4.46 | 3.68 | 3.46 |
+
+big_loop only gets faster once most of its loop fits, and at 4 KB it drops to 1.21. stride and ptr_chase work on 16 KB and 8 KB, so no size here helps them. Longer lines help code and arrays read in order. stride does best with 8-byte lines.
+
+### Write-through against write-back
+
+| Program | CPI, write-through | CPI, write-back | Words written, write-through | Words written, write-back |
+|---|---:|---:|---:|---:|
+| seq_sum | 4.17 | 3.51 | 2,048 | 2,056 |
+| stride | 7.88 | 6.95 | 6,144 | 12,108 |
+| ptr_chase | 5.99 | 5.30 | 2,560 | 2,948 |
+| matmul | 1.92 | 2.07 | 1,548 | 3,852 |
+| small_loop | 1.27 | 1.27 | 0 | 0 |
+| big_loop | 6.99 | 6.99 | 0 | 0 |
+
+At latency 20 a single store costs 20 cycles, a four-word write-back 24, and loading the line after a store miss another 24. So write-back pays off when a line gets at least three stores, or two if a load has already brought it in. Filling whole arrays does that, and it is where stride's gain comes from: clearing `.bss` saves about 33,000 cycles, while its main loop, with one store per line, loses about 8,000. matmul loses overall, because 963 of its 1,548 stores miss.
+
+### Row-buffer DRAM
+
+| Program | No cache, fixed 20 | No cache, rows | Caches, fixed 20 | Caches, rows | Row hits | Row conflicts |
+|---|---:|---:|---:|---:|---:|---:|
+| seq_sum | 31.47 | 24.74 | 4.17 | 3.56 | 3,082 | 12 |
+| stride | 32.24 | 27.16 | 7.88 | 6.48 | 8,298 | 167 |
+| ptr_chase | 31.57 | 26.94 | 5.99 | 6.01 | 3,443 | 1,184 |
+| matmul | 27.42 | 20.89 | 1.92 | 1.81 | 2,440 | 3 |
+| small_loop | 23.65 | 18.02 | 1.27 | 1.26 | 18 | 0 |
+| big_loop | 21.08 | 16.06 | 6.99 | 5.75 | 6,192 | 0 |
+
+The hit and conflict counts are for the run with write-through caches. ptr_chase jumps between rows, so 26% of its accesses are conflicts, and with caches it runs no faster than on fixed latency. The programs that move through memory in order almost always hit the open row.
+
+### Average access time check
+
+At fixed latency the sweep works out the stall cycles from the miss counts (formula in VERIFICATION_PLAN.md) and compares them with the counted ones. Data stalls match exactly in every run, and instruction refill cycles are within 4 cycles.
+
+### Mutation check
+
+56 of 56 mutants caught, with the assertions off (`CF_NO_ASSERT=1`) and with them on: the 27 from milestone 2 plus 29 for the memory system. The last column is what caught each one with the assertions off.
+
+| Mutant | Test that caught it | How it showed up |
+|---|---|---|
+| PC moves while a fetch is waiting | random latency, alu | wrong PC retired |
+| old fetch accepted after a redirect | random latency, branch | wrong instruction retired |
+| waiting fetch switches to the new address after a redirect | random latency, branch | request changed before it was accepted |
+| fetch goes on after a halt | random latency, alu | extra fetch after the halt |
+| WB repeats during a data wait | random latency, mem | same instruction retired twice |
+| load or store finishes when accepted, before the answer | random latency, mem | wrong load data |
+| store sent again while waiting | random latency, mem | second request while one is outstanding |
+| frozen EX loses its forwarded rs1 value | random latency, memwait | wrong result |
+| frozen EX loses its forwarded rs2 value | random latency, memwait | wrong result |
+| load-use stall counted on every frozen cycle | random latency, hazards | counters do not add up to the cycle count |
+| fetch counted as sent before memory accepts it | random latency, alu | request changed before it was accepted |
+| EX/MEM not frozen during a data wait | random latency, mem | wrong PC retired |
+| IF/ID keeps moving during a data wait | random latency, mem | wrong PC retired |
+| fetch bubble counted even when a redirect or halt clears it | random latency, alu | counters do not add up to the cycle count |
+| first cycle of a data wait not counted | random latency, mem | counters do not add up to the cycle count |
+| instruction cache: index from the wrong bits | cache unit test | miss where the reference cache hits |
+| instruction cache: one tag bit ignored | cache unit test | wrong data |
+| instruction cache: valid never set | cache unit test | never answers |
+| instruction cache: wrong word of the line | cache unit test | wrong data |
+| instruction cache: refill goes to the wrong line | cache unit test | wrong data |
+| instruction cache: valid bits survive reset | cache unit test | wrong data after the second reset |
+| data cache: store hit leaves the old word in the line | cache unit test | wrong load data |
+| data cache: byte mask reversed on a store hit | cache unit test | wrong load data |
+| data cache: write-back goes to the new line's address | cache unit test | wrong load data |
+| data cache: dirty never cleared | cache unit test | never answers |
+| data cache: dirty never set | cache unit test | wrong load data |
+| arbiter: data keeps the port, fetch starves | random latency with caches, alu | no halt within 2,000,000 cycles |
+| arbiter: a waiting request is swapped for another | random latency with caches, mem | request changed before it was accepted |
+| console stores treated as RAM | random latency, memwait | write outside RAM |
+
+The first run of the first ten handshake mutants missed two: the frozen EX losing its forwarded value, and the stall counted twice. The random memory was equally slow on both ports, which keeps instructions too far apart to depend on each other during a wait. Two more latency profiles and `memwait.S` closed the gap.
+
+With the assertions on, eight mutants are stopped by an assertion before the testbench notices: `a_no_load_fwd_rs1`, `a_no_load_fwd_rs2`, `a_no_new_work_after_stop`, `a_stop_fetch`, `a_if_wait_holds_pc`, `a_mem_wait_holds_pc`, `a_no_new_fetch_after_stop` and `a_one_stall_cause`. So those eight have been seen to fire on a real bug. The other pipeline assertions have only been seen to pass.
+
+### Regression
+
+536 passed, 0 failed, with coverage on, split over four processes.
+
+| Group | Tests |
+|---|---:|
+| Both cores with zero-latency memory (the earlier regression plus `memwait.S`) | 287 |
+| Waiting memory in RTL, 3 cycles, without and with caches | 28 |
+| Random latency, 14 programs on four builds, 3 seeds (1 for matmul) | 56 |
+| Random latency, 20 random programs on four builds, 3 seeds | 80 |
+| Random latency, 17 trap programs without and with caches, 3 seeds | 34 |
+| Fixed DRAM, 20 cycles, no cache | 14 |
+| Row-buffer DRAM behind both caches | 14 |
+| Cache unit tests | 9 |
+| DRAM model on its own | 14 |
+
+With zero-latency memory the pipeline still takes exactly the cycles it took before: the counts match on all 136 programs from milestone 2 and on the six benchmarks. The cycle formula with fetch and data stalls is checked at the end of every run that halts normally.
+
+`make latency` also passed (136 tests at the time, before the trap programs were added, run in four processes): 100 random latency seeds for every program on all four builds, 10 for matmul, and 100 seeds for each of the 20 random programs.
+
+Functional coverage is 181 of 181 bins on both cores. Line and toggle coverage is 724 of 742 (97%) for the pipeline with its caches and 347 of 377 (92%) for the single-cycle core. The new uncovered points are the burst-length signals, whose upper bits never toggle with fixed line sizes, the store path of the write-through cache inside the write-back build, and in the single-cycle build the memory ports it does not use.
+
+### Synthesis of the core (`make synth`)
+
+| | Before the memory ports | Now |
+|---|---:|---:|
+| Pipeline, generic cells | 8,503 | 8,804 |
+| Pipeline, iCE40 SB_LUT4 | 3,285 | 3,460 |
+| Pipeline, iCE40 flip-flops | 1,720 | 1,789 |
+
+Logic synthesis only, and only of the core. The caches are not included. The 69 extra flip-flops are mostly the one-entry instruction buffer and the address of a fetch being dropped. The single-cycle core did not change in RTL (6,425 generic cells).
+
 ## Local rerun under WSL2 (2026-12-25)
 
 The checks in the table below, rerun on my own PC and compared with the cloud numbers in this file. The milestone 1 commit was not rerun. Every test count, cycle count and CPI came out the same. The only differences are small synthesis changes that follow the Yosys version.
@@ -37,16 +227,18 @@ Functional coverage on `6d53c27` is 181 of 181 bins on both cores. Line and togg
 | Milestone 2, pipeline | 3,285 | 3,283 | 3,285 |
 | Milestone 2, single-cycle | 3,068 | 3,061 | 3,068 |
 | Ready/valid ports, pipeline (`729d053`) | 3,563 | 3,565 | 3,565 |
-| Current `main`, pipeline (`6d53c27`) | 3,588 | 3,572 | not recorded |
-| Current `main`, single-cycle (`6d53c27`) | 3,079 | 3,076 | not recorded |
+| Fixed-latency DRAM, pipeline (`6d53c27`) | 3,588 | 3,572 | not recorded |
+| Fixed-latency DRAM, single-cycle (`6d53c27`) | 3,079 | 3,076 | not recorded |
 
 Generic cells on `6d53c27` are 9,161 for the pipeline and 6,406 for the single-cycle core, with either version.
 
-### Cache branch
+### Caches and row-buffer DRAM
 
-The open cache and row-buffer DRAM branch (pull request 2, commit `4c8a2df`) was run too. It is not on `main`. Its results match the ones it reports: 502 tests passed, the 120-run sweep wrote a `sweep.csv` identical to the committed one, the DRAM table at 10, 20 and 50 cycles is the same, the 100-seed latency run passed (136 tests), and 51 of 51 mutants were caught with assertions on and off.
+Commit `4c8a2df`, the cache and DRAM work before it was merged with `main`, was run too. Its results match the ones it reported in the cloud: 502 tests passed, the 120-run sweep wrote a `sweep.csv` identical to the committed one, the DRAM table at 10, 20 and 50 cycles is the same, the 100-seed latency run passed (136 tests), and 51 of 51 mutants were caught with assertions on and off. The merged version, with 536 tests and 56 mutants, has not been rerun locally yet.
 
 ## Fixed-latency DRAM and stall counters (2026-12-25)
+
+This model and the pipeline's stall logic have since been replaced (see the memory system section at the top).
 
 The testbench's DRAM model sits in front of both pipeline ports with no caches: one channel, one request at a time, data before fetch when both arrive together. The pipeline now counts fetch stall and data stall cycles. All runs were on the GitHub Actions `ubuntu-24.04` runner with the same tool versions as below. The local rerun is in the section above.
 
@@ -104,7 +296,7 @@ What the numbers say:
 
 ## Ready/valid memory ports on the pipeline (2026-12-25)
 
-The pipeline's instruction and data ports now use a request/response handshake, so memory can take any number of cycles. Run on the GitHub Actions `ubuntu-24.04` runner with the same tool versions as the benchmark baseline below. The local rerun of current `main` is at the top of this file.
+The pipeline's instruction and data ports now use a request/response handshake, so memory can take any number of cycles. Run on the GitHub Actions `ubuntu-24.04` runner with the same tool versions as the benchmark baseline below. The local rerun is in the WSL2 section above. This handshake has since been replaced (see the memory system section at the top).
 
 ### Lint and regression
 
@@ -168,7 +360,7 @@ The extra logic is the fetch state machine, its address register and the freeze 
 
 Six C programs in `benchmarks/` that each stress memory in a known way. This run sets the baseline: memory still answers in zero cycles, so every cycle the pipeline loses here is a load-use stall or a branch redirect. Once memory has latency, the same programs show what memory costs.
 
-Run on the GitHub Actions `ubuntu-24.04` runner by the CI workflow (`make coverage`, then `make cpi`). The local rerun is at the top of this file. Verilator 5.020, riscv64-unknown-elf-gcc 13.2.0, cocotb 1.9.2.
+Run on the GitHub Actions `ubuntu-24.04` runner by the CI workflow (`make coverage`, then `make cpi`), not on my laptop yet. Verilator 5.020, riscv64-unknown-elf-gcc 13.2.0, cocotb 1.9.2.
 
 Regression: 285 passed, 0 failed. That is the 273 from milestone 2 plus the six benchmarks on each core.
 

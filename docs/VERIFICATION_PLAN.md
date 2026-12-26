@@ -1,6 +1,6 @@
 # CoreForge verification plan
 
-Scope: the single-cycle core (milestone 1) and the five-stage pipelined core (milestone 2). Both run the identical test list through the same lock-step testbench; the pipeline adds its own directed test, assertions and mutants, listed in the milestone 2 sections below.
+Scope: the single-cycle core (milestone 1) and the five-stage pipelined core (milestone 2). Both run the identical test list through the same lock-step testbench; the pipeline adds its own directed test, assertions and mutants, listed in the milestone 2 sections below. It also runs again with slow memory and with caches (Memory waits, Caches).
 
 Measured results for this plan are in [RESULTS.md](RESULTS.md). Nothing in this file is a result.
 
@@ -29,6 +29,7 @@ Checking only final results (a checksum at the end of a program) finds bugs late
 | `branch.S` | All six branches taken and not taken; signed vs unsigned boundary values; equal operands for BGE/BGEU; a backward loop that must run exactly 5 times |
 | `jump.S` | JAL link value; JAL with rd = x0; JALR target and link; JALR clears bit 0; negative JALR offset; JALR with rd == rs1 (link written after the target is computed); call/return |
 | `mem.S` | LB/LH/LW/LBU/LHU at every legal offset with sign and zero extension; SB and SH write only their lanes; SH ignores the upper bits of rs2; negative offsets; load to x0; store then load the same word |
+| `memwait.S` | Dependencies, load-use pairs, branches and ECALL behind a load or store that is still waiting (see Memory waits) |
 | `upper.S` | LUI including 0xfffff and 0; AUIPC relative to its own address; writes to x0 from four instruction classes; FENCE as a no-op |
 
 ### C program (`verification/programs/c/sort.c`)
@@ -160,7 +161,7 @@ Every trap test puts `sb x29, 0(x28)` (x28 = console, x29 = 'X') right after the
 
 ### Pipeline assertions (`verification/sva/cf_core_pipe_sva.sv`)
 
-The single-cycle invariants (PC aligned, halt sticky, trap implies halt, PC frozen and no writes when halted, load/store exclusive, store has lanes) plus:
+The single-cycle invariants (PC aligned, halt sticky, trap implies halt, PC frozen and no writes when halted, store has lanes) plus:
 
 | Property | Rule |
 |---|---|
@@ -182,36 +183,100 @@ The single-cycle invariants (PC aligned, halt sticky, trap implies halt, PC froz
 
 The testbench counts cycles, retired instructions, retired loads and stores, load-use stalls (`stall_load_use`) and redirects (`flush_redirect`) for every run and writes them to `build/sim/<core>/<test>/stats.json`. `make cpi` tabulates them.
 
+## Memory waits
+
+### Runs with slow memory
+
+| Test | Memory | What it is for |
+|---|---|---|
+| all `[pipe]` tests | `cf_mem_resp`, 0 cycles | Must show no fetch or data stalls, so cycle counts are the same as before the handshake |
+| `test_rtl_latency` | `cf_mem_resp`, 3 cycles, without and with caches | The RTL responder with a delay |
+| `test_latency` | `RandomMemory`, 0 to 8 cycles, ready dropped at random | The stall logic, on four builds: no cache, instruction cache, both caches, both with write-back. 3 seeds per program by default; `make latency` runs 100 (10 for matmul) |
+| `test_latency_trap` | `RandomMemory`, without and with caches | The 17 trap programs: the trap must stay precise and the store behind it must not leak out while memory waits |
+| `test_latency_random_program` | `RandomMemory` | 20 random programs, 5 of them with misaligned accesses |
+| `test_dram` | `FixedDram`, 20 cycles (`make dram` runs 10, 20 and 50) | The CPI split |
+| `test_dram_rows` | `RowDram` | The row-buffer model behind the caches |
+
+`memwait.S` holds the directed sequences for this: a consumer frozen in EX while its producer leaves WB, a load-use pair stuck behind a store, a branch resolved while MEM waits, and ECALL behind a waiting store.
+
+`RandomMemory` picks one of three profiles from the seed. With only uniformly slow memory, instructions are so far apart in the pipeline that they never depend on each other during a wait, and two mutants survived. One profile now answers fetches at once and delays only data, and another is mostly fast on both ports.
+
+On top of the lock-step comparison, these runs check that:
+
+- a waiting request never changes, and no port has two requests outstanding
+- every retired load or store sent exactly one RAM request with the right address, byte mask and data
+- the core sends at most one more fetch after it halts
+- the model's memory equals the reference model's at the end
+- the cycle formula in ARCHITECTURE.md holds (checked on every run that halts normally, whatever the memory)
+
+`test_dram_model.py` checks the Python model's own timing without a simulator.
+
+### Handshake assertions
+
+| Property | Rule |
+|---|---|
+| `a_ireq_stable`, `a_dreq_stable` | A request holds until it is accepted |
+| `a_ireq_one_outstanding`, `a_dreq_one_outstanding` | No new request while one is unanswered |
+| `a_store_once` | A store in MEM is accepted once |
+| `a_if_wait_holds_pc` | The PC holds while its fetch is unanswered |
+| `a_mem_wait_holds_pc` | The PC holds while MEM waits |
+| `a_mem_wait_no_commit` | Nothing retires, traps or writes a register after the first cycle of a MEM wait |
+| `a_no_new_fetch_after_stop` | After a halt or trap, the only fetch left is the one being dropped |
+| `a_one_stall_cause` | At most one of the stall outputs is high in a cycle |
+
+`a_re_we_exclusive` is gone from the pipeline's list, because one `req_we` bit replaced the separate read and write enables.
+
+### Handshake mutants
+
+Thirteen `mem_*` mutants: the PC moves during an IF wait, a stale fetch is accepted after a redirect, a killed request changes address, fetch continues after a halt, MEM/WB is not bubbled during a wait, a load or store retires on acceptance instead of on the response, a store is sent twice, a frozen EX loses its forwarded value (rs1 and rs2), a load-use stall is counted on every frozen cycle, a fetch counts as sent before memory accepts it, and EX/MEM or IF/ID keeps moving during a data wait.
+
+Two `cnt_*` mutants break the stall counters: a fetch bubble is counted even though a redirect or halt cleared it, and the first cycle of a data wait is missed. The cycle formula catches both.
+
+CI does not run the mutation check on every push, since it rebuilds the simulator for every mutant. The `mutation` label on a pull request runs it with the assertions on and off (`.github/workflows/mutation.yml`). The `dram-sweep` label runs `test_dram` at 10, 20 and 50 cycles.
+
+## Caches
+
+`test_icache_unit` and `test_dcache_unit` drive one cache at a time with 5,000 accesses per run in a mix of sequential, random and conflicting addresses. `RandomMemory` answers the misses. Each is built with three geometries (size and line size), and the data cache in both write modes. Every access checks:
+
+- the data, against a plain byte array
+- hit or miss, against `CacheRef`, a small Python model of a direct-mapped cache
+- with write-through, that the word is in memory when the store completes
+
+At the end the data cache test pushes out the dirty lines and compares all of memory. Each test resets halfway and starts over with different memory contents, so a line that survives reset shows up as wrong data.
+
+In the full core the lock-step comparison already catches a wrong load or instruction. These runs add `CacheRef` on the retired loads and stores, so a cache that returns the right data but misses when it should hit also fails, and they compare final memory with the reference model after flushing dirty lines.
+
+### Cache and arbiter mutants
+
+| Group | Bugs planted |
+|---|---|
+| Instruction cache | index from the wrong bits, a tag bit ignored, valid never set, wrong word returned, refill into the wrong line, valid bits kept across reset |
+| Data cache | store hit leaves the cached word stale, wrong byte mask, write-back to the new address, dirty never cleared, dirty never set |
+| Arbiter and decode | data can lock out fetch, a waiting request swapped for another, console stores treated as RAM |
+
+### Average memory access time check
+
+`scripts/sweep.py` works out the stall cycles from the miss counts alone and compares them with what the core counted, for every benchmark on fixed-latency DRAM:
+
+`refill cycles = instruction misses x (L + W) + cycles waiting behind a data request`
+
+`data stalls = load misses x (L + W) + stores x L + cycles waiting behind a fetch` (write-through)
+
+`data stalls = (misses + write-backs) x (L + W) + cycles waiting behind a fetch` (write-back)
+
+A difference above 1% (plus 50 cycles for short runs) stops the sweep.
+
+### Still missing for the memory system
+
+- Functional coverage bins for cache events: eviction of a dirty line by a load and by a store, a refill that is no longer needed after a redirect, both sides missing in the same cycle.
+- Assertions inside the caches and the arbiter. The checks there are all in the testbench.
+- Self-modifying code, which is not supported with an instruction cache.
+
 ### Still missing for the pipeline
 
 - Functional coverage bins for pipeline events: each forwarding path used for rs1 and rs2, stall before each instruction class, flush by each branch type, a trap with older instructions still in MEM and WB.
 - Random programs with backward branches, so loops stress the flush logic.
 - A load-use stall and a redirect in the same cycle window as a trap (only partly hit by random misaligned programs).
-
-## Memory system additions
-
-### Ready/valid memory ports
-
-The pipeline's memory ports now use a handshake (see ARCHITECTURE.md, "Memory handshake"). Four checks cover it:
-
-1. Zero latency. Every existing test still runs with memory answering in the same cycle. The pipeline's cycle counts must match the numbers from before the handshake exactly. That proves the change only added the ability to wait.
-2. Random latency (`test_latency_*`, pipeline only). The testbench drives the responders' `accept_en` and `resp_en` inputs at random each cycle, with odds chosen per seed, so requests wait for `req_ready` and responses come back from zero to many cycles later. Directed and C programs run with 10 seeds each (`CF_LATENCY_SEEDS`), 30 random programs, every trap program and every benchmark. Lock-step against the reference model must pass every time.
-3. Fixed latency. The directed and C programs also run on a build with `MEM_LATENCY=3`, so the responder's own latency counter is tested without the testbench's help.
-4. Assertions: requests stay stable until accepted, at most one request outstanding per port, no second request while one is outstanding, every response matches an accepted request, and nothing reaches WB in the cycle after a MEM wait.
-
-The responder drives `0xDEADBEEF` on its read data whenever `resp_valid` is low, so a core that uses data before the response gets wrong results instead of lucky right ones.
-
-### Stall counters and the DRAM model
-
-The testbench records `stall_fetch` and `stall_mem` with the other counters and, on every pipeline run that halts normally, checks that the cycle count equals instructions + 4 + load-use stalls + 2 x redirects + fetch stalls + data stalls. That runs at zero latency, under random delays, at a fixed 3 cycles and behind the DRAM model, so the counters are checked in every situation that makes the pipeline wait. Three mutants break the counters (count a fetch bubble that a redirect throws away, miss the first cycle of a data wait, count a load-use stall again while frozen); the formula check catches them.
-
-The directed programs and sort.c run behind 20-cycle DRAM in every regression (`test_dram_program`). The benchmark sweep at 10, 20 and 50 cycles takes much longer, so it runs with `make dram`, or in CI when a pull request gets the `dram-sweep` label.
-
-### Handshake mutants
-
-Eight mutants in `scripts/mutation_smoke.py`: PC moves while a fetch is outstanding, a stale fetch is used after a redirect, fetch ignores `req_ready`, MEM/WB isn't bubbled during a data wait, EX/MEM isn't frozen, a frozen EX keeps a stale operand, IF/ID keeps moving during a data wait, and a load leaves MEM before its response. Most of them can only be caught by the slow-memory tests, because at zero latency the code they break never runs.
-
-The mutation check rebuilds the simulator for every mutant, so CI doesn't run it on every push. Adding the `mutation` label to a pull request runs it twice, with and without assertions (`.github/workflows/mutation.yml`).
 
 ## Failure modes to watch for
 
@@ -241,6 +306,14 @@ Pipeline-specific:
 - Flushing IF/ID but not ID/EX on a redirect, so one wrong-path instruction runs.
 - Branch target computed with the PC of the wrong stage.
 - A store younger than a trapping instruction reaching memory, or the trapping store itself.
+
+With memory that waits:
+
+- A fetch that was sent before a redirect being accepted as the target instruction.
+- A store sent again because the pipe is still frozen on it.
+- An instruction frozen in EX losing a forwarded value once its producer has left WB.
+- One cycle counted under two causes, so the CPI split does not add up.
+- A dirty line written back to the address of the line replacing it.
 
 ## Debugging a failing test
 

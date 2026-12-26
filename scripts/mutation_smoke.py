@@ -7,8 +7,7 @@ means the tests have a blind spot. The original file is always restored.
 
 Shared-module mutants affect both cores; core-specific mutants are only
 caught by that core's runs. The regression runs both cores every time, with
-5 random seeds per core to keep it quick. The slow-memory tests run on the
-pipeline with 2 seeds per program.
+5 random seeds per core to keep it quick.
 
 Usage: python3 scripts/mutation_smoke.py [-k <pytest filter>] [--only <name>[,<name>...]]
 """
@@ -20,6 +19,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 
+DEFAULT = "test_directed or c_sort or test_trap or test_random"
+LATENCY = "test_latency"    # for bugs that only show when memory makes the core wait
+ICACHE = "test_icache_unit"
+DCACHE = "test_dcache_unit"
+
+# (name, file, old text, new text[, pytest filter])
 MUTANTS = [
     ("sra_as_srl", "rtl/core/cf_alu.sv",
      "ALU_SRA:  y = $unsigned($signed(a) >>> shamt);", "ALU_SRA:  y = a >> shamt;"),
@@ -75,7 +80,7 @@ MUTANTS = [
     ("pipe_no_flush_on_redirect", "rtl/core/cf_core_pipe.sv",
      "assign flush = ex_redirect || ex_stop;", "assign flush = ex_stop;"),
     ("pipe_flush_keeps_id_ex", "rtl/core/cf_core_pipe.sv",
-     "end else if (flush || stall) begin", "end else if (stall) begin"),
+     "      if (flush || stall) begin", "      if (stall) begin"),
     ("pipe_no_fetch_stop", "rtl/core/cf_core_pipe.sv",
      "        fetch_stop  <= 1'b1;", "        fetch_stop  <= 1'b0;"),
     # Two independent gates stop a trapping store; removing only one is an
@@ -88,39 +93,92 @@ MUTANTS = [
     ("pipe_branch_target_wrong_pc", "rtl/core/cf_core_pipe.sv",
      "(id_ex.pc + id_ex.imm)", "(if_id.pc + id_ex.imm)"),
 
-    # ---- memory handshake (ready/valid ports) ----
-    ("mem_pc_moves_during_fetch_wait", "rtl/core/cf_core_pipe.sv",
-     "        end else if (if_got) begin", "        end else if (1'b1) begin"),
-    ("mem_stale_fetch_after_redirect", "rtl/core/cf_core_pipe.sv",
-     "f_discard <= (f_state_next != F_IDLE) && (f_discard || (flush && adv && !halted));",
-     "f_discard <= 1'b0;"),
+    # ---- waiting for memory ----
+    ("mem_pc_moves_in_if_wait", "rtl/core/cf_core_pipe.sv",
+     "        if_id.valid        <= 1'b0;\n",
+     "        if_id.valid        <= 1'b0;\n        pc <= pc + 32'd4;\n", LATENCY),
+    ("mem_stale_fetch_accepted", "rtl/core/cf_core_pipe.sv",
+     "ibuf_valid || (imem_resp_valid && !if_kill);", "ibuf_valid || imem_resp_valid;", LATENCY),
+    ("mem_kill_drops_request_addr", "rtl/core/cf_core_pipe.sv",
+     "assign imem_req_addr  = if_kill ? if_kill_addr : pc;", "assign imem_req_addr  = pc;", LATENCY),
+    ("mem_fetch_after_stop", "rtl/core/cf_core_pipe.sv",
+     " && (if_kill || !fetch_stop);", ";", LATENCY),
+    ("mem_wb_not_bubbled", "rtl/core/cf_core_pipe.sv",
+     "      mem_wb.valid <= 1'b0;\n      // The producer", "      // The producer", LATENCY),
+    ("mem_retire_on_accept", "rtl/core/cf_core_pipe.sv",
+     "assign mem_wait   = mem_access && !dmem_resp_valid;",
+     "assign mem_wait   = dmem_req_valid && !dmem_req_ready;", LATENCY),
+    ("mem_store_sent_twice", "rtl/core/cf_core_pipe.sv",
+     "else if (dmem_req_valid && dmem_req_ready) mem_sent <= 1'b1;",
+     "else if (dmem_req_valid && dmem_req_ready) mem_sent <= !dmem_req_we;", LATENCY),
+    ("mem_frozen_ex_loses_fwd_rs1", "rtl/core/cf_core_pipe.sv",
+     "      if (fwd_memwb_rs1) id_ex.rs1_val <= wb_value;\n", "", LATENCY),
+    ("mem_frozen_ex_loses_fwd_rs2", "rtl/core/cf_core_pipe.sv",
+     "      if (fwd_memwb_rs2) id_ex.rs2_val <= wb_value;\n", "", LATENCY),
+    ("mem_stall_double_counted", "rtl/core/cf_core_pipe.sv",
+     "assign stall_load_use = stall && !flush && !halted && !mem_wait;",
+     "assign stall_load_use = stall && !flush && !halted;", LATENCY),
     ("mem_fetch_ignores_ready", "rtl/core/cf_core_pipe.sv",
-     "assign f_accept = imem_req_valid && imem_req_ready;", "assign f_accept = imem_req_valid;"),
-    ("mem_wb_not_bubbled_during_wait", "rtl/core/cf_core_pipe.sv",
-     "mem_wb.valid <= 1'b0;   // MEM is waiting", "mem_wb.valid <= ex_mem.valid;   // MEM is waiting"),
+     "else if (imem_req_valid && imem_req_ready) if_sent <= 1'b1;",
+     "else if (imem_req_valid) if_sent <= 1'b1;", LATENCY),
     ("mem_ex_mem_not_frozen", "rtl/core/cf_core_pipe.sv",
-     "      if (adv) begin\n        ex_mem.valid", "      if (1'b1) begin\n        ex_mem.valid"),
-    ("mem_frozen_ex_keeps_stale_operand", "rtl/core/cf_core_pipe.sv",
-     "        id_ex.rs1_val <= ex_rs1;\n        id_ex.rs2_val <= ex_rs2;", "        // operands not refreshed"),
+     "      if (fwd_memwb_rs2) id_ex.rs2_val <= wb_value;\n",
+     "      if (fwd_memwb_rs2) id_ex.rs2_val <= wb_value;\n      ex_mem.valid <= id_ex.valid;\n", LATENCY),
     ("mem_ifid_moves_during_data_wait", "rtl/core/cf_core_pipe.sv",
-     "      if (adv) begin\n        if (ex_redirect) begin", "      if (1'b1) begin\n        if (ex_redirect) begin"),
-    ("mem_load_done_before_response", "rtl/core/cf_core_pipe.sv",
-     "assign mem_done = mem_needs && d_taken;", "assign mem_done = mem_needs && (d_taken || d_accept);"),
+     "      if (fwd_memwb_rs2) id_ex.rs2_val <= wb_value;\n",
+     "      if (fwd_memwb_rs2) id_ex.rs2_val <= wb_value;\n"
+     "      if (if_ready && !flush && !stall && !fetch_stop) begin\n"
+     "        pc <= pc + 32'd4; if_id.valid <= 1'b1; if_id.pc <= pc; if_id.instr <= if_instr;\n"
+     "      end\n", LATENCY),
 
-    # ---- stall counters (caught by the cycle formula check) ----
+    # ---- stall counters (caught by the cycle formula) ----
     ("cnt_fetch_bubble_counted_after_flush", "rtl/core/cf_core_pipe.sv",
-     "assign stall_fetch = adv && !flush && !stall", "assign stall_fetch = adv && !stall"),
+     "assign stall_fetch    = if_id.fetch_bubble && !flush &&",
+     "assign stall_fetch    = if_id.fetch_bubble &&", LATENCY),
     ("cnt_data_stall_misses_first_cycle", "rtl/core/cf_core_pipe.sv",
-     "assign stall_mem   = mem_wait && !halted;", "assign stall_mem   = mem_wait && !halted && d_pending;"),
-    ("cnt_load_use_counted_while_frozen", "rtl/core/cf_core_pipe.sv",
-     "assign stall_load_use = stall && !flush && !halted && adv;",
-     "assign stall_load_use = stall && !flush && !halted;"),
+     "assign stall_data     = mem_wait;", "assign stall_data     = mem_wait && mem_sent;", LATENCY),
+
+    # ---- instruction cache ----
+    ("ic_index_from_wrong_bits", "rtl/mem/cf_icache.sv",
+     ["assign {tag, idx, word} = req_addr[31:2];", "= {tag, idx, {(WW+2){1'b0}}};"],
+     ["assign {idx, tag, word} = req_addr[31:2];", "= {idx, tag, {(WW+2){1'b0}}};"], ICACHE),
+    ("ic_tag_drops_a_bit", "rtl/mem/cf_icache.sv",
+     "(tags[idx] == tag)", "(tags[idx][TW-1:1] == tag[TW-1:1])", ICACHE),
+    ("ic_valid_not_set", "rtl/mem/cf_icache.sv",
+     "          valid[idx] <= 1'b1;\n", "", ICACHE),
+    ("ic_wrong_word_in_line", "rtl/mem/cf_icache.sv",
+     "assign resp_rdata = data[{idx, word}];", "assign resp_rdata = data[{idx, ~word}];", ICACHE),
+    ("ic_refill_wrong_index", "rtl/mem/cf_icache.sv",
+     "data[{idx, beat}] <= mem_resp_rdata;", "data[{~idx, beat}] <= mem_resp_rdata;", ICACHE),
+    ("ic_valid_survives_reset", "rtl/mem/cf_icache.sv",
+     "      valid     <= '0;\n", "", ICACHE),
+
+    # ---- data cache ----
+    ("dc_store_hit_leaves_line_stale", "rtl/mem/cf_dcache.sv",
+     "if (resp_valid && req_we && hit) begin", "if (resp_valid && req_we && hit && !through) begin", DCACHE),
+    ("dc_wrong_byte_mask", "rtl/mem/cf_dcache.sv",
+     "if (req_be[b]) data", "if (req_be[3-b]) data", DCACHE),
+    ("dc_writeback_to_new_address", "rtl/mem/cf_dcache.sv",
+     "mem_req_addr = {tags[idx], idx,", "mem_req_addr = {tag, idx,", DCACHE),
+    ("dc_dirty_never_cleared", "rtl/mem/cf_dcache.sv",
+     "            dirty[idx] <= 1'b0;\n", "", DCACHE),
+    ("dc_dirty_never_set", "rtl/mem/cf_dcache.sv",
+     "        if (!through) dirty[idx] <= 1'b1;\n", "", DCACHE),
+
+    # ---- arbiter and address decode ----
+    ("arb_starves_fetch", "rtl/mem/cf_mem_arbiter.sv",
+     "? owner_d : d_req_valid;", "? owner_d : 1'b1;", LATENCY),
+    ("arb_swaps_waiting_request", "rtl/mem/cf_mem_arbiter.sv",
+     "assign sel_d = (busy || locked) ?", "assign sel_d = busy ?", LATENCY),
+    ("console_store_cached", "rtl/soc/cf_soc.sv",
+     "assign sel_ram     = (dmem_addr < MEM_BYTES);",
+     "assign sel_ram     = (dmem_addr < MEM_BYTES) || sel_console;", LATENCY),
 ]
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("-k", default="directed or c_sort or trap or random or latency_program or latency_fixed3 or dram_program")
+    ap.add_argument("-k", help="pytest filter to use for every mutant")
     ap.add_argument("--only", help="run only these mutants (comma-separated names)")
     args = ap.parse_args()
 
@@ -132,7 +190,7 @@ def main() -> int:
 
     only = set(args.only.split(",")) if args.only else None
     survived = []
-    for name, rel, old, new in MUTANTS:
+    for name, rel, old, new, *tests in MUTANTS:
         if only and name not in only:
             continue
         path = ROOT / rel
@@ -153,9 +211,10 @@ def main() -> int:
             subprocess.run(["rm", "-rf", str(ROOT / "build" / "verilator_soc")], check=True)
             res = subprocess.run(
                 [sys.executable, "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider",
-                 str(ROOT / "verification" / "cocotb" / "test_core.py"), "-k", args.k],
+                 str(ROOT / "verification" / "cocotb" / "test_core.py"), "-k",
+                 args.k or (tests[0] if tests else DEFAULT)],
                 capture_output=True, text=True,
-                env={**os.environ, "CF_RANDOM_SEEDS": "5", "CF_LATENCY_SEEDS": "2"})
+                env={**os.environ, "CF_RANDOM_SEEDS": "5"})
             caught = res.returncode != 0
             summary = [l for l in res.stdout.splitlines() if l.startswith("FAILED")][:1]
             print(f"[{'caught' if caught else 'SURVIVED'}] {name}  {summary[0] if summary else ''}")
