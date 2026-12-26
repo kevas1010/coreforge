@@ -19,6 +19,9 @@ module cf_core_pipe_sva (
   input logic        rf_we,
   input logic        mem_wait,
   input logic        if_kill,
+  input logic        stall_load_use,
+  input logic        stall_fetch,
+  input logic        stall_data,
   input logic        imem_req_valid,
   input logic        imem_req_ready,
   input logic [31:0] imem_req_addr,
@@ -126,11 +129,15 @@ module cf_core_pipe_sva (
   a_no_new_fetch_after_stop: assert property (disable iff (rst)
     (fetch_stop && imem_req_valid) |-> if_kill);
 
+  // A lost cycle has one cause, so at most one stall output is high.
+  a_one_stall_cause: assert property (disable iff (rst)
+    $onehot0({stall_load_use, stall_fetch, stall_data}));
+
 endmodule
 
 bind cf_core_pipe cf_core_pipe_sva u_sva (
   .clk, .rst, .pc, .halted, .trapped, .fetch_stop, .stall, .flush, .ex_stop,
-  .rf_we, .mem_wait, .if_kill,
+  .rf_we, .mem_wait, .if_kill, .stall_load_use, .stall_fetch, .stall_data,
   .imem_req_valid, .imem_req_ready, .imem_req_addr, .imem_resp_valid,
   .dmem_req_valid, .dmem_req_ready, .dmem_req_addr, .dmem_req_we, .dmem_req_be,
   .dmem_req_wdata, .dmem_resp_valid,

@@ -9,7 +9,7 @@ Shared-module mutants affect both cores; core-specific mutants are only
 caught by that core's runs. The regression runs both cores every time, with
 5 random seeds per core to keep it quick.
 
-Usage: python3 scripts/mutation_smoke.py [-k <pytest filter>] [--only <name>]
+Usage: python3 scripts/mutation_smoke.py [-k <pytest filter>] [--only <name>[,<name>...]]
 """
 import argparse
 import os
@@ -118,6 +118,25 @@ MUTANTS = [
     ("mem_stall_double_counted", "rtl/core/cf_core_pipe.sv",
      "assign stall_load_use = stall && !flush && !halted && !mem_wait;",
      "assign stall_load_use = stall && !flush && !halted;", LATENCY),
+    ("mem_fetch_ignores_ready", "rtl/core/cf_core_pipe.sv",
+     "else if (imem_req_valid && imem_req_ready) if_sent <= 1'b1;",
+     "else if (imem_req_valid) if_sent <= 1'b1;", LATENCY),
+    ("mem_ex_mem_not_frozen", "rtl/core/cf_core_pipe.sv",
+     "      if (fwd_memwb_rs2) id_ex.rs2_val <= wb_value;\n",
+     "      if (fwd_memwb_rs2) id_ex.rs2_val <= wb_value;\n      ex_mem.valid <= id_ex.valid;\n", LATENCY),
+    ("mem_ifid_moves_during_data_wait", "rtl/core/cf_core_pipe.sv",
+     "      if (fwd_memwb_rs2) id_ex.rs2_val <= wb_value;\n",
+     "      if (fwd_memwb_rs2) id_ex.rs2_val <= wb_value;\n"
+     "      if (if_ready && !flush && !stall && !fetch_stop) begin\n"
+     "        pc <= pc + 32'd4; if_id.valid <= 1'b1; if_id.pc <= pc; if_id.instr <= if_instr;\n"
+     "      end\n", LATENCY),
+
+    # ---- stall counters (caught by the cycle formula) ----
+    ("cnt_fetch_bubble_counted_after_flush", "rtl/core/cf_core_pipe.sv",
+     "assign stall_fetch    = if_id.fetch_bubble && !flush &&",
+     "assign stall_fetch    = if_id.fetch_bubble &&", LATENCY),
+    ("cnt_data_stall_misses_first_cycle", "rtl/core/cf_core_pipe.sv",
+     "assign stall_data     = mem_wait;", "assign stall_data     = mem_wait && mem_sent;", LATENCY),
 
     # ---- instruction cache ----
     ("ic_index_from_wrong_bits", "rtl/mem/cf_icache.sv",
@@ -160,7 +179,7 @@ MUTANTS = [
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("-k", help="pytest filter to use for every mutant")
-    ap.add_argument("--only", help="run a single mutant by name")
+    ap.add_argument("--only", help="run only these mutants (comma-separated names)")
     args = ap.parse_args()
 
     # A run that was killed mid-mutant leaves <file>.mutation_backup behind.
@@ -169,9 +188,10 @@ def main() -> int:
         bak.rename(bak.with_suffix(""))
         print(f"[restore] {bak.with_suffix('')} restored from an interrupted run")
 
+    only = set(args.only.split(",")) if args.only else None
     survived = []
     for name, rel, old, new, *tests in MUTANTS:
-        if args.only and name != args.only:
+        if only and name not in only:
             continue
         path = ROOT / rel
         original = path.read_text()

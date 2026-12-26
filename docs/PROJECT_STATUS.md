@@ -1,6 +1,6 @@
 # Project status
 
-Last updated: 2026-12-25. States used below:
+Last updated: 2026-12-26. States used below:
 
 - done: implemented and checked by a command that was run, with the result in RESULTS.md
 - unverified: written but never run, or run only partly
@@ -31,7 +31,7 @@ Last updated: 2026-12-25. States used below:
 | Yosys logic synthesis (generic, iCE40) | done | no place and route |
 | Dockerfile | unverified | not built or tested yet |
 | GitHub Actions workflow | done | first run passed 2026-12-24 (lint, regression, coverage, synthesis) |
-| Run everything under WSL2 | todo | |
+| Run everything under WSL2 | done | same results as the cloud up to `4c8a2df`; see RESULTS.md. The merged memory system still needs a local rerun. The Dockerfile was not part of it |
 
 ## Milestone 2: five-stage pipeline
 
@@ -43,7 +43,7 @@ Last updated: 2026-12-25. States used below:
 | Shared SoC (`cf_soc`, `PIPELINED` parameter) and shared testbench | done | every core-level test runs on both cores |
 | Hazard directed test (`hazards.S`) | done | |
 | Shadow-store checks in trap tests | done | |
-| Pipeline SVA properties (25) | done, partly | pass in every run; individual firing not shown |
+| Pipeline SVA properties (26) | done, partly | pass in every run; individual firing not shown |
 | Pipeline mutants (14) | done | all caught, also with assertions disabled |
 | CPI measurement and report (`make cpi`) | done | 1.162 overall |
 | Memory benchmarks and zero-latency baseline (`benchmarks/`, `make bench`) | done | first step of the memory system; numbers in RESULTS.md, measured in CI |
@@ -65,7 +65,7 @@ Last updated: 2026-12-25. States used below:
 | Shared memory port and arbiter | done | `rtl/mem/cf_mem_arbiter.sv` |
 | Row-buffer DRAM model | done | timings are placeholders |
 | Cache and DRAM sweep, chart, access-time check | done | `make sweep` |
-| Memory-system mutants (24) | done | all caught, also with assertions disabled |
+| Memory-system mutants (29) | done | all caught, also with assertions disabled |
 | Handshake assertions | done, partly | pass in every run; individual firing not shown for most |
 | Functional coverage bins for cache events | todo | |
 | Synthesis of the caches | todo | only the cores are synthesised |

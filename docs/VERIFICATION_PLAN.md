@@ -192,6 +192,7 @@ The testbench counts cycles, retired instructions, retired loads and stores, loa
 | all `[pipe]` tests | `cf_mem_resp`, 0 cycles | Must show no fetch or data stalls, so cycle counts are the same as before the handshake |
 | `test_rtl_latency` | `cf_mem_resp`, 3 cycles, without and with caches | The RTL responder with a delay |
 | `test_latency` | `RandomMemory`, 0 to 8 cycles, ready dropped at random | The stall logic, on four builds: no cache, instruction cache, both caches, both with write-back. 3 seeds per program by default; `make latency` runs 100 (10 for matmul) |
+| `test_latency_trap` | `RandomMemory`, without and with caches | The 17 trap programs: the trap must stay precise and the store behind it must not leak out while memory waits |
 | `test_latency_random_program` | `RandomMemory` | 20 random programs, 5 of them with misaligned accesses |
 | `test_dram` | `FixedDram`, 20 cycles (`make dram` runs 10, 20 and 50) | The CPI split |
 | `test_dram_rows` | `RowDram` | The row-buffer model behind the caches |
@@ -221,12 +222,17 @@ On top of the lock-step comparison, these runs check that:
 | `a_mem_wait_holds_pc` | The PC holds while MEM waits |
 | `a_mem_wait_no_commit` | Nothing retires, traps or writes a register after the first cycle of a MEM wait |
 | `a_no_new_fetch_after_stop` | After a halt or trap, the only fetch left is the one being dropped |
+| `a_one_stall_cause` | At most one of the stall outputs is high in a cycle |
 
 `a_re_we_exclusive` is gone from the pipeline's list, because one `req_we` bit replaced the separate read and write enables.
 
 ### Handshake mutants
 
-Ten `mem_*` mutants: the PC moves during an IF wait, a stale fetch is accepted after a redirect, a killed request changes address, fetch continues after a halt, MEM/WB is not bubbled during a wait, a load or store retires on acceptance instead of on the response, a store is sent twice, a frozen EX loses its forwarded value (rs1 and rs2), and a load-use stall is counted on every frozen cycle.
+Thirteen `mem_*` mutants: the PC moves during an IF wait, a stale fetch is accepted after a redirect, a killed request changes address, fetch continues after a halt, MEM/WB is not bubbled during a wait, a load or store retires on acceptance instead of on the response, a store is sent twice, a frozen EX loses its forwarded value (rs1 and rs2), a load-use stall is counted on every frozen cycle, a fetch counts as sent before memory accepts it, and EX/MEM or IF/ID keeps moving during a data wait.
+
+Two `cnt_*` mutants break the stall counters: a fetch bubble is counted even though a redirect or halt cleared it, and the first cycle of a data wait is missed. The cycle formula catches both.
+
+CI does not run the mutation check on every push, since it rebuilds the simulator for every mutant. The `mutation` label on a pull request runs it with the assertions on and off (`.github/workflows/mutation.yml`). The `dram-sweep` label runs `test_dram` at 10, 20 and 50 cycles.
 
 ## Caches
 

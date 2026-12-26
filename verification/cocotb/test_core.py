@@ -213,17 +213,20 @@ TRAPS = {
 }
 
 
-@pytest.mark.parametrize("name", list(TRAPS))
-def test_trap(soc_runner, name):
-    words, cause = TRAPS[name]
+def trap_hex(name: str) -> Path:
+    words, _ = TRAPS[name]
     # x28 = console address, x29 = 'X'. The store after the faulting
     # instruction must never happen: if it does, the console output differs
     # from the reference model's and the test fails.
     prologue = enc.li(28, 0x1000_0000) + enc.li(29, ord("X"))
     shadow = [enc.store("sb", 29, 28, 0)]
-    hex_path = write_hex(BUILD / "trap_programs" / f"{name}.hex",
-                         prologue + [enc.NOP] + words + shadow + [enc.ECALL])
-    run_program(soc_runner, f"trap_{name}", hex_path, expect=f"trap:{cause}")
+    return write_hex(BUILD / "trap_programs" / f"{name}.hex",
+                     prologue + [enc.NOP] + words + shadow + [enc.ECALL])
+
+
+@pytest.mark.parametrize("name", list(TRAPS))
+def test_trap(soc_runner, name):
+    run_program(soc_runner, f"trap_{name}", trap_hex(name), expect=f"trap:{TRAPS[name][1]}")
 
 
 def test_ebreak_halts(soc_runner):
@@ -290,6 +293,13 @@ def test_latency_random_program(seed, build):
                          generate(seed, RANDOM_LEN, misaligned=seed % 4 == 0))
     run_program(get_soc(build), f"random_seed{seed}", hex_path, expect="any",
                 mem=f"random:{seed * 1000}:{LATENCY_SEEDS}")
+
+
+@pytest.mark.parametrize("build", ["pipe_ext", "cached_ext"])
+@pytest.mark.parametrize("name", list(TRAPS))
+def test_latency_trap(name, build):
+    run_program(get_soc(build), f"random_trap_{name}", trap_hex(name),
+                expect=f"trap:{TRAPS[name][1]}", mem=f"random:0:{LATENCY_SEEDS}")
 
 
 @pytest.mark.parametrize("latency", DRAM_LATENCIES)
