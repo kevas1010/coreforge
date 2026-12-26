@@ -31,7 +31,7 @@ Last updated: 2026-12-26. States used below:
 | Yosys logic synthesis (generic, iCE40) | done | no place and route |
 | Dockerfile | unverified | not built or tested yet |
 | GitHub Actions workflow | done | first run passed 2026-12-24 (lint, regression, coverage, synthesis) |
-| Run everything under WSL2 | done | same results as the cloud up to `4c8a2df`; see RESULTS.md. The merged memory system still needs a local rerun. The Dockerfile was not part of it |
+| Run everything under WSL2 | done | same results as the cloud up to `ce40ac8`, including the merged memory system; see RESULTS.md. The Dockerfile was not part of it |
 
 ## Milestone 2: five-stage pipeline
 
