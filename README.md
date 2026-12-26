@@ -6,7 +6,7 @@ Where it stands:
 
 - Milestone 1 is a single-cycle core, the known-good baseline.
 - Milestone 2 is a five-stage pipeline (IF, ID, EX, MEM, WB) with forwarding, load-use stalls, branch flushing and precise traps. Measured CPI across the regression is 1.162.
-- The cocotb testbench runs each program on the core and on a Python instruction set simulator at the same time, and compares every retired instruction. `make mutation` plants 56 known bugs in the RTL one at a time, and the testbench catches all 51, with or without the assertions turned on.
+- The cocotb testbench runs each program on the core and on a Python instruction set simulator at the same time, and compares every retired instruction. `make mutation` plants 56 known bugs in the RTL one at a time, and the testbench catches all 56, with or without the assertions turned on.
 - The pipeline can wait for memory. It runs with an instruction cache, a data cache (write-through or write-back) and a DRAM timing model, and the counters split every program's cycles by cause.
 
 Everything is simulation only so far. [docs/PROJECT_STATUS.md](docs/PROJECT_STATUS.md) lists what is done and what isn't, and [docs/RESULTS.md](docs/RESULTS.md) has the measured numbers.
