@@ -31,7 +31,7 @@ Last updated: 2026-12-25. States used below:
 | Yosys logic synthesis (generic, iCE40) | done | no place and route |
 | Dockerfile | unverified | not built or tested yet |
 | GitHub Actions workflow | done | first run passed 2026-12-24 (lint, regression, coverage, synthesis) |
-| Run everything under WSL2 | todo | |
+| Run everything under WSL2 | done | same results as the cloud; see RESULTS.md. The Dockerfile was not part of it |
 
 ## Milestone 2: five-stage pipeline
 
