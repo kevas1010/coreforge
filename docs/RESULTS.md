@@ -192,7 +192,7 @@ Functional coverage is 181 of 181 bins on both cores. Line and toggle coverage i
 
 Logic synthesis only, and only of the core. The caches are not included. The 69 extra flip-flops are mostly the one-entry instruction buffer and the address of a fetch being dropped. The single-cycle core did not change in RTL (6,425 generic cells).
 
-## Local rerun under WSL2 (2026-12-25)
+## Local rerun under WSL2 (2026-12-25 and 2026-12-26)
 
 The checks in the table below, rerun on my own PC and compared with the cloud numbers in this file. The milestone 1 commit was not rerun. Every test count, cycle count and CPI came out the same. The only differences are small synthesis changes that follow the Yosys version.
 
@@ -234,7 +234,21 @@ Generic cells on `6d53c27` are 9,161 for the pipeline and 6,406 for the single-c
 
 ### Caches and row-buffer DRAM
 
-Commit `4c8a2df`, the cache and DRAM work before it was merged with `main`, was run too. Its results match the ones it reported in the cloud: 502 tests passed, the 120-run sweep wrote a `sweep.csv` identical to the committed one, the DRAM table at 10, 20 and 50 cycles is the same, the 100-seed latency run passed (136 tests), and 51 of 51 mutants were caught with assertions on and off. The merged version, with 536 tests and 56 mutants, has not been rerun locally yet.
+Commit `4c8a2df`, the cache and DRAM work before it was merged with `main`, was run too. Its results match the ones it reported in the cloud: 502 tests passed, the 120-run sweep wrote a `sweep.csv` identical to the committed one, the DRAM table at 10, 20 and 50 cycles is the same, the 100-seed latency run passed (136 tests), and 51 of 51 mutants were caught with assertions on and off.
+
+The merged version, `ce40ac8`, was run on 2026-12-26 with the same tools and Yosys 0.72. Everything matches the memory system section at the top.
+
+| Check on `ce40ac8` | Local | Cloud |
+|---|---|---|
+| `make lint` | no warnings | not listed |
+| Regression with coverage | 536 passed | 536 passed |
+| Functional coverage, both cores | 181 of 181 bins | 181 of 181 bins |
+| Line and toggle coverage, pipeline / single-cycle | 724 of 742 / 347 of 377 | 724 of 742 / 347 of 377 |
+| 120-run sweep | `sweep.csv` identical to the committed one | committed `sweep.csv` |
+| DRAM at 10, 20 and 50 cycles, six benchmarks | same CPI, fetch and data parts | see the table at the top |
+| 100-seed latency run | 170 passed | 136 passed on `4c8a2df`, before the 34 trap tests were added |
+| Mutation check, assertions on / off | 56 of 56 / 56 of 56 | 56 of 56 / 56 of 56 |
+| Pipeline synthesis | 8,804 cells, 3,460 SB_LUT4, 1,789 flip-flops | 8,804 cells, 3,460 SB_LUT4, 1,789 flip-flops |
 
 ## Fixed-latency DRAM and stall counters (2026-12-25)
 
